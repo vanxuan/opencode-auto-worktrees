@@ -1,0 +1,23 @@
+{
+  "enabled": true,
+  "mode": "enforce",
+  "autoClaim": true,
+  "autoPromote": true,
+  "shell": "read-only",
+  "shellAllow": [],
+  "blockedTools": [],
+  "allowedTools": [],
+  "blockSubagents": true,
+  "worktrees": {
+    "enabled": true,
+    "namePrefix": "session-",
+    "createBranch": true,
+    "branchPrefix": "session/",
+    "baseBranch": "master",
+    "copyFiles": ["opencode.jsonc", ".env*"],
+    "forceRemove": true,
+    "seedOnStart": false
+  },
+  "logLevel": "info",
+  "logFile": "/tmp/auto-worktrees.log"
+}

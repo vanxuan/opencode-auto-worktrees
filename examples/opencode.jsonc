@@ -1,0 +1,30 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "worktree": {
+    "directory": "../worktrees"
+  },
+  "plugins": [
+    {
+      "package": "opencode-auto-worktrees",
+      "options": {
+        "enabled": true,
+        "mode": "enforce",
+        "autoClaim": true,
+        "autoPromote": true,
+        "shell": "read-only",
+        "blockSubagents": true,
+        "worktrees": {
+          "enabled": true,
+          "namePrefix": "session-",
+          "createBranch": true,
+          "branchPrefix": "session/",
+          "copyFiles": ["opencode.jsonc", ".env*"],
+          "forceRemove": true,
+          "seedOnStart": false
+        },
+        "logLevel": "info",
+        "logFile": "/tmp/auto-worktrees.log"
+      }
+    }
+  ]
+}

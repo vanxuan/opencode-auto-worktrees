@@ -1,0 +1,50 @@
+{
+  "name": "opencode-auto-worktrees",
+  "version": "0.1.0",
+  "description": "OpenCode 2 plugin that coordinates one writer per shared checkout and isolates top-level sessions in per-session Git worktrees.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vanxuan/opencode-auto-worktrees.git"
+  },
+  "homepage": "https://github.com/vanxuan/opencode-auto-worktrees#readme",
+  "bugs": {
+    "url": "https://github.com/vanxuan/opencode-auto-worktrees/issues"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "session",
+    "worktree",
+    "isolation",
+    "concurrency",
+    "read-only",
+    "guard"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.0.0 <3"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.3.2",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

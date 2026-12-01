@@ -1,0 +1,231 @@
+# opencode-auto-worktrees
+
+An [OpenCode 2](https://opencode.ai/) plugin for session isolation with two complementary models:
+
+- **Per-session worktrees (default)** — each new top-level session gets its own Git worktree and is moved into it. Worktrees are the isolation boundary.
+- **Shared-checkout writer guard** — one writer session per canonical checkout. Every other session can read, search, and fetch, but mutating tools are blocked until it becomes the writer.
+
+In worktree mode the canonical guard still governs any session that remains in the shared checkout. Disable worktrees to use only the writer guard.
+
+This plugin never runs inside a session worktree: the canonical checkout owns writer coordination and worktree creation, and a worktree is already isolated.
+
+## How it works
+
+1. On load, the plugin checks whether the current location is the **canonical checkout** (`location.directory === location.project.canonical`). Non-canonical locations are skipped.
+2. When `worktrees.enabled` is true (the default), the plugin reconciles its persisted session-to-worktree mapping at startup. For each new top-level session it creates a worktree through `ctx.worktree.create`, optionally attaches a branch, calls `ctx.session.move`, and records the result. Child sessions stay with their parent. A prompt hook repeats the check so a turn cannot start in the canonical checkout before the move completes. A checkout without a Git work tree (no `.git`) has no worktree source in the host, so the plugin logs a warning and falls back to shared-checkout writer coordination instead of failing prompts.
+3. The writer assignment is stored durably through `ctx.storage`, keyed by project ID and a hash of the checkout directory.
+4. At startup the plugin restores the recorded writer if that session still exists, honors `writerSessionID` when it names a live session, and otherwise auto-claims the most recently updated top-level session. An explicit release is preserved until someone claims or a new session is created.
+5. `session.created` claims the writer when no writer is live. Child and forked sessions are cached but never claim their own role.
+6. `session.deleted` clears the writer and, by default, promotes the most recently updated remaining top-level session. A session moved to a worktree is forgotten by the canonical manager, and a writer that leaves is replaced.
+7. A `tool.execute.before` hook checks every tool call. Read-only sessions are blocked from `write`, `edit`, `patch`, `execute` (Code Mode), image generation, subagents, and other mutating tools. Shell is governed by the `shell` policy.
+8. The `writer` tool lets any canonical session inspect the current role, claim it, or release it. It is a direct tool, not Code Mode: read-only sessions can call it even though `execute` is blocked.
+
+Child sessions inherit the role through their parent chain, so subagents of the writer can write and subagents of a reader cannot.
+
+## Install
+
+Add the plugin to `opencode.jsonc`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "worktree": {
+    "directory": "../worktrees"
+  },
+  "plugins": ["opencode-auto-worktrees"]
+}
+```
+
+With options:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "worktree": {
+    "directory": "../worktrees"
+  },
+  "plugins": [
+    {
+      "package": "opencode-auto-worktrees",
+      "options": {
+        "mode": "enforce",
+        "autoClaim": true,
+        "autoPromote": true,
+        "shell": "read-only",
+        "blockSubagents": true,
+        "worktrees": {
+          "enabled": true,
+          "createBranch": true
+        },
+        "logLevel": "info",
+        "logFile": "/tmp/auto-worktrees.log"
+      }
+    }
+  ]
+}
+```
+
+The top-level `worktree.directory` is OpenCode's parent directory for local worktrees; relative paths resolve against the canonical checkout. If it is omitted, OpenCode uses its default worktree location. Config changes hot-reload; use `/reload` to force a full reload.
+
+For a local checkout, point `plugins` at the directory (it must be a directory, not a bare `.ts` file):
+
+```jsonc
+{
+  "plugins": [
+    { "package": "/absolute/path/to/opencode-auto-worktrees", "options": { "logLevel": "info" } }
+  ]
+}
+```
+
+## Project registration and per-member settings
+
+Register the plugin in the tracked project config `.opencode/opencode.jsonc`, so every new worktree receives the same plugin entry:
+
+```jsonc
+{
+  "plugins": ["/absolute/path/to/opencode-auto-worktrees"]
+}
+```
+
+Each developer keeps their own `.opencode/auto-worktrees.json` in the canonical checkout and adds it to `.gitignore`:
+
+```gitignore
+/opencode.jsonc
+/.opencode/auto-worktrees.json
+```
+
+```jsonc
+{
+  "enabled": true,
+  "mode": "enforce",
+  "worktrees": { "enabled": true, "createBranch": true },
+  "logLevel": "info",
+  "logFile": "/tmp/auto-worktrees.log"
+}
+```
+
+The plugin always reads `.opencode/auto-worktrees.json` from `ctx.location.project.canonical`, so every worktree on that machine uses the canonical file even though the file itself is not present in the worktree. There is no `settingsFile` option. The file is per-member and is not shared through Git. When it is absent, the inline plugin options apply. When it is malformed, the error is logged and the inline options apply. Sibling `.local.json` files are ignored.
+
+If you prefer to register the plugin in the global config instead, the same canonical settings resolution still applies.
+
+## Options
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | Master switch. |
+| `mode` | `"enforce"` \| `"warn"` | `"enforce"` | In `warn` mode, mutating attempts are logged but allowed. |
+| `autoClaim` | boolean | `true` | Claim the most recently updated top-level session when no writer is live. |
+| `autoPromote` | boolean | `true` | Promote another top-level session when the writer is deleted or leaves. |
+| `writerSessionID` | string | unset | Pin the writer to this session ID while it is live. |
+| `shell` | `"block"` \| `"read-only"` \| `"allow"` | `"read-only"` | Shell policy for read-only sessions. |
+| `shellAllow` | string[] | `[]` | Extra command prefixes allowed in `read-only` mode, e.g. `["npm test"]`. |
+| `blockedTools` | string[] | `[]` | Additional tool names read-only sessions may not call. |
+| `allowedTools` | string[] | `[]` | Tool names read-only sessions may always call; wins over other rules. |
+| `blockSubagents` | boolean | `true` | Block `subagent`/`task` for read-only sessions so they cannot delegate a write. |
+| `worktrees.enabled` | boolean | `true` | Create a Git worktree and move each new top-level session into it. Set to `false` for shared-checkout writer coordination only. A non-Git canonical checkout automatically falls back to shared mode. |
+| `worktrees.namePrefix` | string | `"session-"` | Worktree name prefix. The session ID is appended and the result is sanitized. |
+| `worktrees.createBranch` | boolean | `true` | Attach a branch after creating the worktree. Without it the worktree stays on detached `HEAD`. |
+| `worktrees.branchPrefix` | string | `"session/"` | Branch name prefix. The session ID is appended and the result is sanitized. |
+| `worktrees.baseBranch` | string | unset | Starting ref for new worktrees. Omit to start from the canonical checkout's `HEAD`. |
+| `worktrees.copyFiles` | string[] | `[]` | Files or glob patterns, relative to the canonical checkout, copied into each newly created worktree. Supports `*`, `**`, `?`, and character classes; ignored and uncommitted files are included. |
+| `worktrees.forceRemove` | boolean | `true` | Pass `force` when removing a worktree for a deleted session. This discards uncommitted changes. |
+| `worktrees.seedOnStart` | boolean | `false` | At startup, eagerly move existing top-level canonical sessions into worktrees (otherwise they move on their next prompt). |
+| `logLevel` | `"silent"` \| `"error"` \| `"info"` \| `"debug"` | `"error"` | Plugin log verbosity. `debug` adds per-call guard and lifecycle decision traces. |
+| `logFile` | string | unset | Optional JSON-lines diagnostics file; the host does not capture plugin console output. |
+
+Unknown options and wrong-typed values fall back to defaults. `shellAllow`, `blockedTools`, and `allowedTools` accept arrays or comma-separated strings; values are trimmed and deduplicated.
+
+## Per-session worktrees
+
+Worktrees are created for **top-level sessions**. Child and subagent sessions stay with their parent. New top-level sessions are moved when created; an existing canonical session is moved when it next starts a turn, and `seedOnStart` moves existing top-level sessions eagerly at startup.
+
+Worktree isolation requires a Git work tree at the canonical checkout (a `.git` directory, or a `.git` file for a linked worktree). In a plain directory that is not a Git repository, the host has no worktree source, so the plugin logs a warning and keeps sessions in the canonical checkout under the writer guard. If the host still reports `Worktree.SourceDirectoryNotFoundError` at creation time, the plugin disables further creation for that process instead of rejecting every prompt.
+
+What happens:
+
+- The plugin creates the worktree through the host API, optionally runs `git -C <worktree> switch -c <branch>`, then calls `session.move`. A prompt hook repeats this check and fails closed if the worktree cannot be created or the move fails, so a turn does not silently run in the canonical checkout.
+- When `worktrees.copyFiles` is non-empty, matching files are copied from the canonical checkout into the new worktree before `session.move`. Patterns are relative to the checkout, support `*`, `**`, `?`, and character classes, and include ignored or uncommitted files. Absolute paths, `..`, and `.git` paths are rejected; missing patterns and copy failures are logged and do not block the move.
+- The session-to-worktree mapping is persisted in `ctx.storage`. At startup the plugin reconciles it, retries pending moves and removals, and adopts existing worktrees whose state was lost when their name and session agree.
+- On `session.deleted`, the worktree is removed. `forceRemove` defaults to `true`, so uncommitted changes and untracked files (including copied config) are discarded. With `forceRemove: false`, a dirty worktree fails removal, the record stays in a retryable `removing` state, and startup tries again.
+- A moved session is removed from canonical writer coordination. If it was the writer, the plugin clears the role and promotes another canonical session when `autoPromote` is enabled.
+
+Worktrees share the Git object database but not the working tree, index, uncommitted changes, ignored files, `.env`, installed dependencies, or build output. Commit or stash work that the new session needs before it moves. Use `worktrees.copyFiles` for local config such as `opencode.jsonc` or `.env`, and OpenCode's project startup script for dependencies or generated files. Branches created by the plugin are not deleted when the worktree is removed, so commits remain reachable; delete them manually when no longer needed.
+
+A worktree is outside the canonical checkout, so OpenCode's `external_directory` permission can apply to tools that run there. If the configured worktree parent prompts on every tool call, add an `external_directory` allow rule for that parent.
+
+## Using the writer tool
+
+The tool takes one required action:
+
+- `status` — show the checkout directory, current writer, this session's role, and the recorded reason.
+- `claim` — make this session the writer. Any live top-level session can claim; the previous writer immediately becomes a reader.
+- `release` — stop being the writer. Only the current writer can release. With `autoPromote`, the next top-level session may be promoted on the next lifecycle event.
+
+Claiming is cooperative: it does not interrupt another session that is already mid-write.
+
+## Enforcement and limitations
+
+- This is a cooperative guardrail inside OpenCode, **not an OS sandbox**. A read-only session can still read files and environment data, run allowed commands, and fetch URLs. Use OS permissions or containers if readers must be untrusted.
+- The shell allowlist is deliberately conservative and checks every pipeline/list segment. It rejects command substitution, backticks, process substitution, background execution, unsafe redirection, and dangerous flags (for example `find -delete`, `sed -i`, `git commit`). `git status` and `git diff` may refresh the index; that is accepted.
+- Unknown custom or MCP tools are allowed by default. Add their names to `blockedTools` if they can modify state.
+- The guard only governs the canonical checkout. Worktree sessions are isolated by the worktree, not by a per-worktree writer role.
+- Worktree creation is fail-closed. If Git, the worktree directory, or `session.move` fails, the prompt is rejected instead of silently running in the shared checkout. The exception is `Worktree.SourceDirectoryNotFoundError` (a non-Git checkout): isolation is disabled and the session continues under the writer guard. Inspect the plugin log for the cause.
+- Worktree removal does not merge or delete branches. Commits on a branch created by the plugin remain after the worktree is removed; detached worktrees can lose commits when removed.
+- The writer record is per project and checkout directory. Two locations in the same project do not share a writer.
+- If durable storage fails, the in-memory role is kept for the current process and the failure is logged. `claim` and `release` surface storage failures to the caller.
+- If the writer disappears without a delete event, the next startup or `session.created` event replaces it. `writerSessionID` pins a live session but does not protect against that session being deleted.
+- `mode: "warn"` is useful for a trial rollout; switch to `"enforce"` once the workflow is trusted.
+
+## Local development
+
+```sh
+npm install
+npm run check        # typecheck + unit tests
+npm run typecheck
+npm test
+```
+
+To verify a running instance, check the active plugin list:
+
+```sh
+opencode plugin list
+opencode api get '/api/plugin?location%5Bdirectory%5D=%2Fpath%2Fto%2Fproject'
+```
+
+Look for the `auto-worktrees` entry with `state.status: "active"`. Then:
+
+1. Open two sessions in the same checkout.
+2. Call `writer` with `status` in both.
+3. Try an `edit` or `write` from the reader; expect a read-only error mentioning the writer.
+4. Call `writer` with `claim` in the reader, then retry the write; it should succeed.
+5. In the original writer, verify its role changed to reader.
+6. Create a new top-level session and confirm `worktree_list` shows its worktree and the session runs in that directory.
+7. Delete the session and confirm the worktree is removed. With `forceRemove: false`, a dirty worktree remains with a retryable removal record instead.
+
+### Plugin diagnostics
+
+Set `logLevel: "debug"` with a `logFile` to collect decision traces for tuning:
+
+- `resolved` — effective options and directories at setup.
+- `project settings loaded` — the per-member settings file and its keys.
+- `writer state` / `session inventory` — startup restoration and eligible-session counts.
+- `guard decision` — one line per tool call with the session, tool, role (`writer`, `reader`, `outside-checkout`, or `writer-tool`), and allow/deny reason.
+- `writer session.*` and `worktree session.*` — how each lifecycle event was routed.
+- `ensure ...`, `creating worktree`, `branch attached`, `worktree created`, and `worktree copy complete` — worktree steps and timings.
+- `worktree adoption` — skipped-adoption counts by reason at startup.
+
+Debug adds one line per guarded tool call, so rotate or truncate `logFile`. The plugin log is separate from the host server log; for host-level diagnostics set `OPENCODE_LOG_LEVEL=DEBUG` and inspect `~/.local/share/opencode/log/opencode.log` (`role=server`).
+
+## Architecture
+
+- `src/index.ts` — `Plugin.define` entrypoint, canonical writer/worktree wiring, and registration cleanup.
+- `src/adapter.ts` — thin adapter from the OpenCode context to the `Host` port, plus the structural host types.
+- `src/manager.ts` — writer state machine (restore, claim, release, promote, detach, guard).
+- `src/worktrees.ts` — per-session worktree lifecycle (create, branch, move, reconcile, remove).
+- `src/guard.ts` — tool and shell classification policy.
+- `src/options.ts`, `src/store.ts`, `src/logger.ts` — validation, durable-record helpers, console/file logging.
+- `test/` — `node:test` unit tests; no running OpenCode server needed.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [MIT](LICENSE).

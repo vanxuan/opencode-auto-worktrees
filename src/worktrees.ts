@@ -1,0 +1,890 @@
+import type {
+  Host,
+  Logger,
+  RelevantEvent,
+  SessionSummary,
+  WorktreeRecord,
+  WorktreeState,
+  WorktreeSummary,
+} from "./types.js"
+
+export interface WorktreeManagerHooks {
+  /**
+   * Called when a session has actually been moved into its worktree. The
+   * canonical writer manager uses this to forget a writer that left.
+   */
+  onActivated?(sessionID: string): Promise<void> | void
+}
+
+export interface WorktreeManager {
+  /** Reconcile persisted worktrees, then consume lifecycle events. */
+  start(): Promise<void>
+  /** Process one event. Exported for testing and manual reconciliation. */
+  handle(event: RelevantEvent): Promise<void>
+  /** Create or restore the worktree for a session, then move the session into it. */
+  ensure(sessionID: string): Promise<void>
+  /** Stop consuming events. Idempotent. */
+  stop(): void
+}
+
+/** Sanitize a prefix without discarding a meaningful trailing separator. */
+function sanitizePrefix(value: string): string {
+  return value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^\.+/, "")
+}
+
+/** Sanitize a value that becomes a directory name. */
+function sanitizeName(value: string): string {
+  const cleaned = sanitizePrefix(value).replace(/[.-]+$/g, "")
+  return cleaned === "." || cleaned === ".." ? "" : cleaned
+}
+
+/** Stable worktree name; the session id makes it recoverable without storage. */
+export function worktreeName(prefix: string, sessionID: string): string {
+  return sanitizeName(`${prefix.trim()}${sessionID.trim()}`) || "session"
+}
+
+/** Stable branch name. Git permits slashes, but not empty path segments. */
+export function branchName(prefix: string, sessionID: string): string {
+  const normalized = `${prefix.trim()}${sessionID.trim()}`
+    .toLowerCase()
+    .replace(/[^a-z0-9/._-]+/g, "-")
+    .replace(/\/+/g, "/")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[/.-]+|[/.-]+$/g, "")
+    .slice(0, 200)
+    .replace(/[/.-]+$/g, "")
+  return normalized || `session-${sessionID.toLowerCase()}`
+}
+
+function isOutsideCanonical(host: Host, session: SessionSummary): boolean {
+  return Boolean(session.directory && session.directory !== host.directory)
+}
+
+/**
+ * The host has no worktree source row for this checkout, which happens for
+ * non-VCS directories. Retrying cannot help; degrade to shared-checkout
+ * coordination instead of failing every prompt.
+ */
+function isSourceDirectoryNotFound(error: unknown): boolean {
+  return String(error).includes("Worktree.SourceDirectoryNotFoundError")
+}
+
+export function createWorktreeManager(
+  host: Host,
+  logger: Logger,
+  hooks: WorktreeManagerHooks = {},
+): WorktreeManager {
+  const controller = new AbortController()
+  const records = new Map<string, WorktreeRecord>()
+
+  let ready: Promise<void> | undefined
+  let started = false
+  let worktreesUnavailable = false
+  let queue: Promise<unknown> = Promise.resolve()
+
+  /** Serialize state transitions so create/move/remove cannot interleave. */
+  function serialize<T>(task: () => Promise<T>): Promise<T> {
+    const run = queue.then(task, task)
+    queue = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  function ensureReady(): Promise<void> {
+    ready ??= initialize()
+    return ready
+  }
+
+  function stateUnlocked(): WorktreeState {
+    return {
+      directory: host.directory,
+      projectID: host.projectID,
+      records: [...records.values()],
+    }
+  }
+
+  /** Persist the current mapping. In-memory state survives a storage failure. */
+  async function persist(): Promise<boolean> {
+    try {
+      await host.writeWorktreeState(stateUnlocked())
+      return true
+    } catch (error) {
+      logger.error("failed to persist worktree state", { error: String(error) })
+      return false
+    }
+  }
+
+  async function activated(sessionID: string): Promise<void> {
+    if (!hooks.onActivated) return
+    try {
+      await hooks.onActivated(sessionID)
+    } catch (error) {
+      logger.error("failed to detach moved session from writer coordination", {
+        sessionID,
+        error: String(error),
+      })
+    }
+  }
+
+  function activeRecord(record: WorktreeRecord): WorktreeRecord {
+    const { error: _error, ...rest } = record
+    return { ...rest, state: "active", updatedAt: Date.now() }
+  }
+
+  /**
+   * Remove a worktree and its record. A dirty worktree without `forceRemove`
+   * leaves a `removing` record behind so startup can retry.
+   */
+  async function removeRecord(record: WorktreeRecord, why: string): Promise<void> {
+    const removing: WorktreeRecord = {
+      ...record,
+      state: "removing",
+      updatedAt: Date.now(),
+    }
+    records.set(record.sessionID, removing)
+    await persist()
+
+    if (!(await host.pathExists(record.directory))) {
+      records.delete(record.sessionID)
+      await persist()
+      logger.info("worktree directory already gone", {
+        sessionID: record.sessionID,
+        directory: record.directory,
+        why,
+      })
+      return
+    }
+
+    try {
+      await host.removeWorktree({
+        projectID: host.projectID,
+        directory: record.directory,
+        force: host.options.worktrees.forceRemove,
+      })
+      records.delete(record.sessionID)
+      await persist()
+      logger.info("worktree removed", {
+        sessionID: record.sessionID,
+        directory: record.directory,
+        why,
+        branch: record.branch ?? null,
+      })
+    } catch (error) {
+      const failed: WorktreeRecord = {
+        ...removing,
+        updatedAt: Date.now(),
+        error: String(error),
+      }
+      records.set(record.sessionID, failed)
+      await persist()
+      logger.error("failed to remove worktree; will retry at startup", {
+        sessionID: record.sessionID,
+        directory: record.directory,
+        why,
+        error: String(error),
+      })
+    }
+  }
+
+  /** Retry moves for records that already existed and remove orphaned worktrees. */
+  async function reconcile(): Promise<void> {
+    for (const record of [...records.values()]) {
+      logger.debug("reconciling worktree record", {
+        sessionID: record.sessionID,
+        directory: record.directory,
+        state: record.state,
+      })
+      let session: SessionSummary | undefined
+      try {
+        session = await host.getSessionAnywhere(record.sessionID)
+      } catch (error) {
+        // Never delete a worktree because a lookup failed. The record is
+        // retried at the next startup or prompt.
+        logger.error("failed to look up worktree session; leaving record untouched", {
+          sessionID: record.sessionID,
+          directory: record.directory,
+          error: String(error),
+        })
+        continue
+      }
+
+      if (!session) {
+        await removeRecord(record, "session-missing")
+        continue
+      }
+
+      if (record.state === "removing") {
+        await removeRecord(record, "retry-removal")
+        continue
+      }
+
+      if (!(await host.pathExists(record.directory))) {
+        records.delete(record.sessionID)
+        await persist()
+        logger.warn("recorded worktree directory is missing; dropped record", {
+          sessionID: record.sessionID,
+          directory: record.directory,
+        })
+        continue
+      }
+
+      if (session.directory === record.directory) {
+        if (record.state !== "active") {
+          records.set(record.sessionID, activeRecord(record))
+          await persist()
+        }
+        logger.debug("worktree record already active", {
+          sessionID: record.sessionID,
+          directory: record.directory,
+        })
+        // Also reconcile a stale canonical writer after a restart.
+        await activated(record.sessionID)
+        continue
+      }
+
+      // Pending moves and sessions that are back in the canonical checkout are
+      // restored. A session in a different worktree is treated as a manual
+      // move and the now-orphaned record is removed instead.
+      if (
+        record.state === "pending-move" ||
+        !session.directory ||
+        session.directory === host.directory
+      ) {
+        try {
+          await host.moveSession({
+            sessionID: record.sessionID,
+            directory: record.directory,
+          })
+          records.set(record.sessionID, activeRecord(record))
+          await persist()
+          await activated(record.sessionID)
+          logger.info("completed worktree move", {
+            sessionID: record.sessionID,
+            directory: record.directory,
+          })
+        } catch (error) {
+          const failed: WorktreeRecord = {
+            ...record,
+            updatedAt: Date.now(),
+            error: String(error),
+          }
+          records.set(record.sessionID, failed)
+          await persist()
+          logger.error("failed to complete worktree move", {
+            sessionID: record.sessionID,
+            directory: record.directory,
+            error: String(error),
+          })
+        }
+        continue
+      }
+
+      logger.info("recorded worktree no longer owns its session; removing", {
+        sessionID: record.sessionID,
+        directory: record.directory,
+        sessionDirectory: session.directory ?? null,
+      })
+      await removeRecord(record, "session-moved")
+    }
+  }
+
+  /**
+   * Recover worktrees whose state document was lost. The name prefix and
+   * session id are enough to re-establish ownership when the session agrees.
+   */
+  async function adopt(discovered: readonly WorktreeSummary[]): Promise<void> {
+    const prefix = sanitizePrefix(host.options.worktrees.namePrefix.trim())
+    if (!prefix) {
+      logger.debug("worktree adoption skipped", { reason: "empty-name-prefix" })
+      return
+    }
+
+    const known = new Set([...records.values()].map((record) => record.directory))
+    const skipped: Record<string, number> = {}
+    const skip = (reason: string): void => {
+      skipped[reason] = (skipped[reason] ?? 0) + 1
+    }
+    let adopted = 0
+
+    for (const entry of discovered) {
+      if (entry.directory === host.directory) {
+        skip("canonical")
+        continue
+      }
+      if (known.has(entry.directory)) {
+        skip("known")
+        continue
+      }
+      if (!(await host.pathExists(entry.directory))) {
+        skip("missing-directory")
+        continue
+      }
+
+      const base = entry.directory.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? ""
+      if (!base.startsWith(prefix)) {
+        skip("prefix-mismatch")
+        continue
+      }
+
+      const sessionID = base.slice(prefix.length)
+      if (!sessionID) {
+        skip("empty-session-id")
+        continue
+      }
+      if (records.has(sessionID)) {
+        skip("record-exists")
+        continue
+      }
+
+      let session: SessionSummary | undefined
+      try {
+        session = await host.getSessionAnywhere(sessionID)
+      } catch (error) {
+        logger.warn("failed to inspect an existing worktree; skipping adoption", {
+          sessionID,
+          directory: entry.directory,
+          error: String(error),
+        })
+        skip("lookup-failed")
+        continue
+      }
+      if (!session) {
+        skip("session-missing")
+        continue
+      }
+      if (session.parentID) {
+        skip("child-session")
+        continue
+      }
+      if (session.archived) {
+        skip("archived-session")
+        continue
+      }
+      if (
+        session.directory !== entry.directory &&
+        session.directory &&
+        session.directory !== host.directory
+      ) {
+        skip("session-elsewhere")
+        continue
+      }
+
+      const state = session.directory === entry.directory ? "active" : "pending-move"
+      records.set(sessionID, {
+        sessionID,
+        projectID: host.projectID,
+        directory: entry.directory,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        state,
+      })
+      adopted += 1
+      await persist()
+      logger.info("adopted existing worktree", {
+        sessionID,
+        directory: entry.directory,
+        state,
+      })
+
+      if (state === "pending-move") {
+        try {
+          await ensureUnlocked(sessionID)
+        } catch (error) {
+          logger.error("failed to move a session into an adopted worktree", {
+            sessionID,
+            directory: entry.directory,
+            error: String(error),
+          })
+        }
+      } else {
+        await activated(sessionID)
+      }
+    }
+
+    logger.debug("worktree adoption", {
+      discovered: discovered.length,
+      adopted,
+      skipped,
+    })
+  }
+
+  async function ensureUnlocked(sessionID: string): Promise<void> {
+    if (worktreesUnavailable) {
+      logger.debug("ensure skipped", { sessionID, reason: "worktrees-unavailable" })
+      return
+    }
+    const startedAt = Date.now()
+
+    let session: SessionSummary | undefined
+    try {
+      session = await host.getSessionAnywhere(sessionID)
+    } catch (error) {
+      throw new Error(`Failed to look up session ${sessionID} for worktree isolation: ${String(error)}`)
+    }
+    if (!session) {
+      throw new Error(`Unknown session ${sessionID}; cannot create a worktree.`)
+    }
+    if (session.parentID || session.archived) {
+      logger.debug("ensure skipped", {
+        sessionID,
+        reason: session.parentID ? "child-session" : "archived-session",
+        ...(session.parentID ? { parentID: session.parentID } : {}),
+      })
+      return
+    }
+
+    let record = records.get(sessionID)
+
+    // A session that is already outside the canonical checkout and has no
+    // record was moved manually. Do not nest another worktree around it.
+    if (!record && isOutsideCanonical(host, session)) {
+      logger.debug("ensure skipped", {
+        sessionID,
+        reason: "outside-canonical",
+        directory: session.directory ?? null,
+      })
+      return
+    }
+
+    if (record?.state === "removing") {
+      const pendingRemoval = record
+      logger.debug("resolving pending worktree removal", {
+        sessionID,
+        directory: pendingRemoval.directory,
+      })
+      if (await host.pathExists(pendingRemoval.directory)) {
+        await removeRecord(pendingRemoval, "restart-removal")
+      } else {
+        records.delete(sessionID)
+        await persist()
+      }
+      if (records.has(sessionID)) {
+        throw new Error(
+          `Worktree ${pendingRemoval.directory} for session ${sessionID} is still being removed; ` +
+            "resolve the removal before continuing.",
+        )
+      }
+      record = undefined
+    }
+
+    if (record && (await host.pathExists(record.directory))) {
+      // Steady state: no work to do, and no need to rewrite storage on every
+      // prompt.
+      if (record.state === "active" && session.directory === record.directory) {
+        logger.debug("ensure steady", { sessionID, directory: record.directory })
+        return
+      }
+
+      // An active record whose session sits in another worktree was moved by
+      // the user. Leave it there; startup reconciliation will prune the orphan.
+      if (
+        record.state === "active" &&
+        session.directory &&
+        session.directory !== record.directory &&
+        session.directory !== host.directory
+      ) {
+        logger.warn("session is outside its recorded worktree; leaving it there", {
+          sessionID,
+          directory: record.directory,
+          sessionDirectory: session.directory,
+        })
+        return
+      }
+
+      const previousDirectory = session.directory ?? null
+      if (session.directory !== record.directory) {
+        try {
+          await host.moveSession({ sessionID, directory: record.directory })
+        } catch (error) {
+          const failed: WorktreeRecord = {
+            ...record,
+            updatedAt: Date.now(),
+            error: String(error),
+          }
+          records.set(sessionID, failed)
+          await persist()
+          throw new Error(
+            `Failed to move session ${sessionID} into worktree ${record.directory}: ${String(error)}`,
+          )
+        }
+      }
+
+      const wasActive = record.state === "active"
+      records.set(sessionID, activeRecord(record))
+      await persist()
+      if (!wasActive || session.directory !== record.directory) {
+        logger.debug("moved session into existing worktree", {
+          sessionID,
+          directory: record.directory,
+          previousDirectory,
+          wasActive,
+        })
+        await activated(sessionID)
+      }
+      return
+    }
+
+    if (record) {
+      records.delete(sessionID)
+      await persist()
+      logger.warn("recorded worktree directory is missing; creating a new one", {
+        sessionID,
+        directory: record.directory,
+      })
+    }
+
+    const name = worktreeName(host.options.worktrees.namePrefix, sessionID)
+    logger.debug("creating worktree", {
+      sessionID,
+      name,
+      baseBranch: host.options.worktrees.baseBranch ?? null,
+    })
+    let created: { directory: string }
+    try {
+      created = await host.createWorktree({
+        projectID: host.projectID,
+        name,
+        ...(host.options.worktrees.baseBranch
+          ? { baseBranch: host.options.worktrees.baseBranch }
+          : {}),
+      })
+    } catch (error) {
+      if (isSourceDirectoryNotFound(error)) {
+        worktreesUnavailable = true
+        logger.error(
+          "worktree isolation unavailable: the host has no worktree source for this checkout; " +
+            "sessions will share the canonical checkout",
+          {
+            sessionID,
+            directory: host.directory,
+            error: String(error),
+          },
+        )
+        return
+      }
+      throw new Error(`Failed to create worktree ${name} for session ${sessionID}: ${String(error)}`)
+    }
+
+    logger.debug("worktree created", {
+      sessionID,
+      directory: created.directory,
+      durationMs: Date.now() - startedAt,
+    })
+
+    // Record the worktree before branch creation so a crash cannot leave an
+    // untracked checkout behind.
+    let pending: WorktreeRecord = {
+      sessionID,
+      projectID: host.projectID,
+      directory: created.directory,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      state: "pending-move",
+    }
+    records.set(sessionID, pending)
+    await persist()
+
+    let branch: string | undefined
+    if (host.options.worktrees.createBranch) {
+      const candidate = branchName(host.options.worktrees.branchPrefix, sessionID)
+      const fallback = `${candidate}-${sessionID.slice(-6)}`
+      try {
+        await host.createBranch(created.directory, candidate)
+        branch = candidate
+        logger.debug("branch attached", {
+          sessionID,
+          directory: created.directory,
+          branch: candidate,
+        })
+      } catch (firstError) {
+        try {
+          await host.createBranch(created.directory, fallback)
+          branch = fallback
+          logger.debug("branch attached with fallback name", {
+            sessionID,
+            directory: created.directory,
+            branch: fallback,
+            candidate,
+          })
+        } catch (secondError) {
+          logger.warn("failed to attach a branch; worktree stays detached", {
+            sessionID,
+            directory: created.directory,
+            candidate,
+            firstError: String(firstError),
+            secondError: String(secondError),
+          })
+        }
+      }
+    }
+
+    if (branch) {
+      pending = { ...pending, branch, updatedAt: Date.now() }
+      records.set(sessionID, pending)
+      await persist()
+    }
+
+    if (host.options.worktrees.copyFiles.length > 0) {
+      try {
+        const result = await host.copyFiles({
+          destinationDirectory: created.directory,
+          patterns: host.options.worktrees.copyFiles,
+        })
+        if (result.copied > 0) {
+          logger.info("copied local files into worktree", {
+            sessionID,
+            directory: created.directory,
+            copied: result.copied,
+          })
+        }
+        if (result.missing.length > 0) {
+          logger.warn("copy patterns matched no files", {
+            sessionID,
+            directory: created.directory,
+            patterns: result.missing,
+          })
+        }
+        if (result.invalid.length > 0) {
+          logger.warn("ignored invalid copy patterns", {
+            sessionID,
+            directory: created.directory,
+            patterns: result.invalid,
+          })
+        }
+        for (const failure of result.failed) {
+          logger.warn("failed to copy a local file into the worktree", {
+            sessionID,
+            directory: created.directory,
+            path: failure.path,
+            error: failure.error,
+          })
+        }
+        logger.debug("worktree copy complete", {
+          sessionID,
+          directory: created.directory,
+          copied: result.copied,
+          missing: result.missing.length,
+          invalid: result.invalid.length,
+          failed: result.failed.length,
+        })
+      } catch (error) {
+        // Copying local config is auxiliary; the worktree is still usable.
+        logger.warn("failed to copy local files into the worktree", {
+          sessionID,
+          directory: created.directory,
+          error: String(error),
+        })
+      }
+    }
+
+    try {
+      await host.moveSession({ sessionID, directory: created.directory })
+    } catch (error) {
+      const failed: WorktreeRecord = {
+        ...pending,
+        updatedAt: Date.now(),
+        error: String(error),
+      }
+      records.set(sessionID, failed)
+      await persist()
+      logger.error("failed to move session into its worktree", {
+        sessionID,
+        directory: created.directory,
+        error: String(error),
+      })
+      throw new Error(
+        `Failed to move session ${sessionID} into worktree ${created.directory}: ${String(error)}`,
+      )
+    }
+
+    const active = activeRecord(pending)
+    records.set(sessionID, active)
+    await persist()
+    await activated(sessionID)
+    logger.info("session moved to worktree", {
+      sessionID,
+      directory: created.directory,
+      branch: branch ?? null,
+      durationMs: Date.now() - startedAt,
+    })
+  }
+
+  async function initialize(): Promise<void> {
+    const supported = await host.supportsWorktrees()
+    logger.debug("worktree support", { directory: host.directory, supported })
+    if (!supported) {
+      worktreesUnavailable = true
+      logger.warn(
+        "worktrees disabled: canonical checkout is not a Git work tree; using shared-checkout writer coordination",
+        { directory: host.directory },
+      )
+      return
+    }
+
+    try {
+      const stored = await host.readWorktreeState()
+      if (stored) {
+        if (stored.directory !== host.directory || stored.projectID !== host.projectID) {
+          logger.warn("ignoring worktree state for another checkout", {
+            storedDirectory: stored.directory,
+            directory: host.directory,
+          })
+        } else {
+          for (const record of stored.records) records.set(record.sessionID, record)
+          logger.debug("worktree state loaded", {
+            directory: stored.directory,
+            records: stored.records.length,
+          })
+        }
+      } else {
+        logger.debug("no worktree state; starting fresh", { directory: host.directory })
+      }
+    } catch (error) {
+      logger.error("failed to read worktree state", { error: String(error) })
+    }
+
+    let discovered: readonly WorktreeSummary[] = []
+    try {
+      discovered = await host.listWorktrees()
+      logger.debug("worktree inventory", { discovered: discovered.length })
+    } catch (error) {
+      logger.warn("failed to list worktrees", { error: String(error) })
+    }
+
+    await reconcile()
+    await adopt(discovered)
+    logger.debug("worktree reconciliation complete", { records: records.size })
+
+    if (!host.options.worktrees.seedOnStart) return
+
+    let sessions: readonly SessionSummary[] = []
+    try {
+      sessions = await host.listSessions()
+    } catch (error) {
+      logger.error("failed to list sessions while seeding worktrees", {
+        error: String(error),
+      })
+      return
+    }
+
+    for (const session of sessions) {
+      if (session.parentID || session.archived) continue
+      try {
+        await ensureUnlocked(session.sessionID)
+      } catch (error) {
+        logger.error("failed to seed worktree", {
+          sessionID: session.sessionID,
+          error: String(error),
+        })
+      }
+    }
+  }
+
+  async function ensure(sessionID: string): Promise<void> {
+    await ensureReady()
+    await serialize(() => ensureUnlocked(sessionID))
+  }
+
+  async function handle(event: RelevantEvent): Promise<void> {
+    await ensureReady()
+
+    if (event.type === "session.created") {
+      const directory = event.data.location?.directory
+      if (directory && directory !== host.directory) {
+        logger.debug("worktree session.created", {
+          sessionID: event.data.sessionID,
+          directory,
+          action: "skip",
+          reason: "outside-canonical",
+        })
+        return
+      }
+      if (event.data.parentID) {
+        logger.debug("worktree session.created", {
+          sessionID: event.data.sessionID,
+          parentID: event.data.parentID,
+          action: "skip",
+          reason: "child-session",
+        })
+        return
+      }
+      logger.debug("worktree session.created", {
+        sessionID: event.data.sessionID,
+        action: "ensure",
+      })
+      await ensure(event.data.sessionID)
+      return
+    }
+
+    if (event.type === "session.deleted") {
+      await serialize(async () => {
+        const record = records.get(event.data.sessionID)
+        logger.debug("worktree session.deleted", {
+          sessionID: event.data.sessionID,
+          action: record ? "remove" : "ignore",
+          ...(record ? { directory: record.directory, state: record.state } : {}),
+        })
+        if (record) await removeRecord(record, "session-deleted")
+      })
+      return
+    }
+
+    await serialize(async () => {
+      const record = records.get(event.data.sessionID)
+      const directory = event.data.location?.directory
+      const action =
+        !record || record.state === "removing" || directory !== record.directory
+          ? "ignore"
+          : record.state === "active"
+            ? "confirm"
+            : "activate"
+      logger.debug("worktree session.moved", {
+        sessionID: event.data.sessionID,
+        directory: directory ?? null,
+        recordedDirectory: record?.directory ?? null,
+        state: record?.state ?? null,
+        action,
+      })
+      if (!record || record.state === "removing") return
+      if (directory !== record.directory) return
+      if (record.state === "active") return
+      records.set(record.sessionID, activeRecord(record))
+      await persist()
+      await activated(record.sessionID)
+    })
+  }
+
+  async function start(): Promise<void> {
+    await ensureReady()
+    if (started) return
+    started = true
+
+    void (async () => {
+      try {
+        for await (const event of host.subscribeEvents(controller.signal)) {
+          try {
+            await handle(event)
+          } catch (error) {
+            logger.error("failed to handle worktree event", {
+              type: event.type,
+              error: String(error),
+            })
+          }
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          logger.error("worktree event stream ended", { error: String(error) })
+        }
+      }
+    })()
+  }
+
+  return {
+    start,
+    handle,
+    ensure,
+    stop: () => controller.abort(),
+  }
+}

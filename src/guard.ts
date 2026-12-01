@@ -1,0 +1,305 @@
+import type { Options } from "./types.js"
+
+/**
+ * Tools that can change the checkout or delegate a change to another session.
+ * `execute` is Code Mode: it cannot touch the filesystem directly, but it can
+ * issue arbitrary `fetch` requests, so it is treated as a writer tool too.
+ */
+const MUTATING_TOOLS = new Set([
+  "write",
+  "edit",
+  "patch",
+  "apply_patch",
+  "multiedit",
+  "shell",
+  "bash",
+  "subagent",
+  "task",
+  "execute",
+  "image_generate",
+  "experimental_image_generate",
+  "automation",
+  "delete",
+  "remove",
+  "rename",
+  "move",
+  "copy",
+  "mkdir",
+  "touch",
+  "chmod",
+  "chown",
+])
+
+/**
+ * Commands a read-only session may run. Matching is by prefix on every
+ * segment of a pipeline, so `git status --short` and `rg foo | head` pass.
+ * This is a cooperative guardrail, not an OS sandbox.
+ */
+export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
+  "pwd",
+  "cd",
+  "ls",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "stat",
+  "file",
+  "du",
+  "df",
+  "tree",
+  "which",
+  "type",
+  "printenv",
+  "echo",
+  "printf",
+  "date",
+  "uname",
+  "whoami",
+  "id",
+  "rg",
+  "grep",
+  "find",
+  "jq",
+  "sort",
+  "uniq",
+  "cut",
+  "tr",
+  "diff",
+  "cmp",
+  "comm",
+  "join",
+  "paste",
+  "column",
+  "nl",
+  "rev",
+  "fold",
+  "expand",
+  "unexpand",
+  "base64",
+  "xxd",
+  "od",
+  "hexdump",
+  "md5sum",
+  "sha1sum",
+  "sha256sum",
+  "cksum",
+  "sed -n",
+  "sed --quiet",
+  "git status",
+  "git diff",
+  "git log",
+  "git show",
+  "git rev-parse",
+  "git ls-files",
+  "git blame",
+  "git describe",
+  "git grep",
+  "git check-ignore",
+  "git check-attr",
+  "git merge-base",
+  "git shortlog",
+  "git show-ref",
+  "git for-each-ref",
+  "git cat-file",
+  "git count-objects",
+  "git fsck",
+  "git branch --list",
+  "git branch -l",
+  "git branch -a",
+  "git branch -r",
+  "git branch -v",
+  "git branch -vv",
+  "git branch -avv",
+  "git branch --show-current",
+  "git remote -v",
+  "git remote show",
+  "git remote get-url",
+  "git config --get",
+  "git config --get-all",
+  "git config --get-regexp",
+  "git config --list",
+  "git config --show-origin",
+  "git tag -l",
+  "git tag --list",
+  "git worktree list",
+  "git stash list",
+  "git stash show",
+  "git reflog show",
+])
+
+export interface ToolDecision {
+  readonly blocked: boolean
+  readonly reason?: string
+}
+
+/** Whether a tool is inherently mutating. Shell is policy-dependent, so it counts. */
+export function isMutatingTool(tool: string, options: Options): boolean {
+  if (options.allowedTools.includes(tool)) return false
+  if (options.blockedTools.includes(tool)) return true
+  if (tool === "shell" || tool === "bash") return options.shell !== "allow"
+  if (tool === "subagent" || tool === "task") return options.blockSubagents
+  return MUTATING_TOOLS.has(tool)
+}
+
+/** Decide whether a read-only session may call `tool` with `input`. */
+export function classifyTool(tool: string, input: unknown, options: Options): ToolDecision {
+  if (options.allowedTools.includes(tool)) return { blocked: false }
+  if (options.blockedTools.includes(tool)) {
+    return { blocked: true, reason: "tool is in blockedTools" }
+  }
+
+  if (tool === "shell" || tool === "bash") {
+    if (options.shell === "allow") return { blocked: false }
+    if (options.shell === "block") {
+      return { blocked: true, reason: "shell is blocked for read-only sessions" }
+    }
+    const command = shellCommand(input)
+    if (!command) return { blocked: true, reason: "shell input does not contain a command" }
+    if (!isReadOnlyShellCommand(command, options.shellAllow)) {
+      return { blocked: true, reason: "command is not in the read-only allowlist" }
+    }
+    return { blocked: false }
+  }
+
+  if (tool === "subagent" || tool === "task") {
+    return options.blockSubagents
+      ? { blocked: true, reason: "subagents are blocked for read-only sessions" }
+      : { blocked: false }
+  }
+
+  if (MUTATING_TOOLS.has(tool)) {
+    return { blocked: true, reason: "tool mutates the workspace" }
+  }
+  return { blocked: false }
+}
+
+function shellCommand(input: unknown): string | undefined {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return undefined
+  const record = input as Record<string, unknown>
+  const command = record.command ?? record.cmd
+  return typeof command === "string" ? command : undefined
+}
+
+/** Split a command into independently checked pipeline/list segments. */
+export function splitShellSegments(command: string): string[] {
+  return command
+    .replace(/\r\n?/g, "\n")
+    .replace(/\|\|/g, "\n")
+    .replace(/&&/g, "\n")
+    .split(/[;|\n]/)
+    .map((segment) => segment.trim())
+    .filter(Boolean)
+}
+
+/** Whether every segment of `command` is an allowed read-only command. */
+export function isReadOnlyShellCommand(command: string, extra: readonly string[] = []): boolean {
+  if (!command.trim()) return true
+  if (command.includes("`") || command.includes("$(") || command.includes("<(") || command.includes(">(")) {
+    return false
+  }
+
+  const prefixes = normalizePrefixes([...DEFAULT_READ_ONLY_COMMANDS, ...extra])
+  const segments = splitShellSegments(command)
+  if (segments.length === 0) return true
+
+  for (const raw of segments) {
+    if (raw.startsWith("!")) return false
+    if (raw.includes("&")) return false
+    if (hasUnsafeRedirection(raw)) return false
+
+    const segment = stripEnvAssignments(raw)
+    if (!segment) continue
+
+    const prefix = matchPrefix(segment, prefixes)
+    if (!prefix) return false
+    if (!segmentIsSafe(segment, prefix)) return false
+  }
+
+  return true
+}
+
+function normalizePrefixes(values: readonly string[]): string[] {
+  return values
+    .map((value) => value.trim().replace(/\s+/g, " "))
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+}
+
+function matchPrefix(segment: string, prefixes: readonly string[]): string | undefined {
+  const normalized = segment.replace(/\s+/g, " ").trim()
+  return prefixes.find(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix} `),
+  )
+}
+
+function stripEnvAssignments(segment: string): string {
+  let result = segment
+  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(result)) {
+    const space = result.indexOf(" ")
+    if (space === -1) return ""
+    result = result.slice(space + 1).trim()
+  }
+  return result
+}
+
+/** Reject writes through redirection while still allowing `2>/dev/null`. */
+function hasUnsafeRedirection(segment: string): boolean {
+  if (segment.includes("<<") || segment.includes("<>")) return true
+  const withoutDevNull = segment.replace(/(?:\d?>>?|&>)\s*\/dev\/null/g, "")
+  return /(?:\d?>>?|&>)/.test(withoutDevNull)
+}
+
+/** Per-command flags that would turn a nominally read-only command into a writer. */
+function segmentIsSafe(segment: string, prefix: string): boolean {
+  const lower = segment.toLowerCase()
+
+  if (prefix === "find" && /\s-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)(\s|$)/.test(segment)) {
+    return false
+  }
+  if (prefix === "rg" && /(^|\s)--pre(=|\s|$)/.test(segment)) return false
+  if (prefix.startsWith("sed") && /(^|\s)(-i|--in-place)(=|\s|$)/.test(segment)) return false
+  if (prefix === "sort" && /(^|\s)(-o|--output)(=|\s|$)/.test(segment)) return false
+  if (prefix === "diff" && /(^|\s)--output(=|\s|$)/.test(segment)) return false
+  if (prefix === "tree" && /(^|\s)-o(\s|$)/.test(segment)) return false
+  if (prefix === "xxd" && /(^|\s)-r(\s|$)/.test(segment)) return false
+  if (prefix === "date" && /(^|\s)(-s|--set)(=|\s|$)/.test(segment)) return false
+
+  if (prefix.startsWith("git")) {
+    if (/(^|\s)(-c|--config-env|--exec-path)(\s|=|$)/.test(segment)) return false
+    if (/(^|\s)--output(=|\s|$)/.test(segment)) return false
+    if (/(^|\s)--ext-diff(\s|$)/.test(segment)) return false
+    if (/\bgit\s+fsck\b/.test(lower) && /(^|\s)--lost-found(\s|$)/.test(segment)) return false
+    if (
+      /\bgit\s+branch\b/.test(lower) &&
+      /(^|\s)(-d|-D|-m|-M|-c|-C|--delete|--move|--copy|--set-upstream-to|--unset-upstream|-u|--edit-description|--force)(\s|=|$)/.test(
+        segment,
+      )
+    ) {
+      return false
+    }
+    if (
+      /\bgit\s+tag\b/.test(lower) &&
+      /(^|\s)(-d|--delete|-f|--force|-a|--annotate|-s|--sign|-m|--message)(\s|=|$)/.test(segment)
+    ) {
+      return false
+    }
+    if (
+      /\bgit\s+remote\b/.test(lower) &&
+      /(^|\s)(add|remove|rm|rename|set-url|set-head|prune|update)(\s|$)/.test(lower)
+    ) {
+      return false
+    }
+    if (
+      /\bgit\s+config\b/.test(lower) &&
+      /(^|\s)(--unset|--add|--replace-all|--rename-section|--remove-section)(\s|=|$)/.test(segment)
+    ) {
+      return false
+    }
+    if (/\bgit\s+stash\b/.test(lower) && !/\bgit\s+stash\s+(list|show)\b/.test(lower)) {
+      return false
+    }
+  }
+
+  return true
+}

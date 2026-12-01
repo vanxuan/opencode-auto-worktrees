@@ -1,0 +1,73 @@
+import { appendFile } from "node:fs/promises"
+import type { Logger, LogLevel } from "./types.js"
+
+const RANK: Record<LogLevel, number> = {
+  silent: 0,
+  error: 1,
+  info: 2,
+  debug: 3,
+}
+
+type Level = "debug" | "info" | "warn" | "error"
+
+/** Minimal console logger. Quiet by default: only errors are emitted. */
+export function consoleLogger(level: LogLevel): Logger {
+  const threshold = RANK[level]
+
+  const emit = (minimum: LogLevel, method: Level, message: string, details?: Record<string, unknown>): void => {
+    if (threshold < RANK[minimum]) return
+    const label = `[auto-worktrees] ${message}`
+    if (details && Object.keys(details).length > 0) console[method](label, details)
+    else console[method](label)
+  }
+
+  return {
+    debug: (message, details) => emit("debug", "debug", message, details),
+    info: (message, details) => emit("info", "info", message, details),
+    warn: (message, details) => emit("error", "warn", message, details),
+    error: (message, details) => emit("error", "error", message, details),
+  }
+}
+
+/**
+ * JSON-lines logger. OpenCode does not surface plugin `console.*` output in its
+ * server log, so an opt-in file is the only reliable way to inspect lifecycle
+ * events in production.
+ */
+export function fileLogger(level: LogLevel, path: string): Logger {
+  const threshold = RANK[level]
+  const emit = (minimum: LogLevel, method: Level, message: string, details?: Record<string, unknown>): void => {
+    if (threshold < RANK[minimum]) return
+    const line = `${JSON.stringify({ ts: new Date().toISOString(), level: method, message, ...details })}\n`
+    void appendFile(path, line, "utf8").catch(() => {
+      // Logging must never break the plugin lifecycle.
+    })
+  }
+
+  return {
+    debug: (message, details) => emit("debug", "debug", message, details),
+    info: (message, details) => emit("info", "info", message, details),
+    warn: (message, details) => emit("error", "warn", message, details),
+    error: (message, details) => emit("error", "error", message, details),
+  }
+}
+
+/** Fan a log line out to multiple sinks. */
+export function compositeLogger(...loggers: readonly Logger[]): Logger {
+  const call = (method: Level) => (message: string, details?: Record<string, unknown>) => {
+    for (const logger of loggers) logger[method](message, details)
+  }
+  return {
+    debug: call("debug"),
+    info: call("info"),
+    warn: call("warn"),
+    error: call("error"),
+  }
+}
+
+export const silentLogger: Logger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+}
