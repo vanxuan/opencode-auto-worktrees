@@ -1,5 +1,7 @@
 # opencode-auto-worktrees
 
+[![check](https://github.com/vanxuan/opencode-auto-worktrees/actions/workflows/ci.yml/badge.svg)](https://github.com/vanxuan/opencode-auto-worktrees/actions/workflows/ci.yml)
+
 An [OpenCode 2](https://opencode.ai/) plugin for session isolation with two complementary models:
 
 - **Per-session worktrees (default)** — each new top-level session gets its own Git worktree and is moved into it. Worktrees are the isolation boundary.
@@ -199,7 +201,7 @@ Look for the `auto-worktrees` entry with `state.status: "active"`. Then:
 3. Try an `edit` or `write` from the reader; expect a read-only error mentioning the writer.
 4. Call `writer` with `claim` in the reader, then retry the write; it should succeed.
 5. In the original writer, verify its role changed to reader.
-6. Create a new top-level session and confirm `worktree_list` shows its worktree and the session runs in that directory.
+6. Create a new top-level session and confirm it runs in its own worktree: check the session location, or look for the `worktree created` line in the plugin log.
 7. Delete the session and confirm the worktree is removed. With `forceRemove: false`, a dirty worktree remains with a retryable removal record instead.
 
 ### Plugin diagnostics
