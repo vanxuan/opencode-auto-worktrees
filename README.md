@@ -17,7 +17,7 @@ This plugin never runs inside a session worktree: the canonical checkout owns wr
 2. When `worktrees.enabled` is true (the default), the plugin reconciles its persisted session-to-worktree mapping at startup. For each new top-level session it creates a worktree through `ctx.worktree.create`, optionally attaches a branch, calls `ctx.session.move`, and records the result. Child sessions stay with their parent. A prompt hook repeats the check so a turn cannot start in the canonical checkout before the move completes. A checkout without a Git work tree (no `.git`) has no worktree source in the host, so the plugin logs a warning and falls back to shared-checkout writer coordination instead of failing prompts.
 3. The writer assignment is stored durably through `ctx.storage`, keyed by project ID and a hash of the checkout directory.
 4. At startup the plugin restores the recorded writer if that session still exists, honors `writerSessionID` when it names a live session, and otherwise auto-claims the most recently updated top-level session. An explicit release is preserved until someone claims or a new session is created.
-5. `session.created` claims the writer when no writer is live. Child and forked sessions are cached but never claim their own role.
+5. `session.created` claims the writer when no writer is live, unless worktrees are active: a new top-level session is about to be moved out of the canonical checkout, so claiming first would only produce a transient claim and a promotion scan with no candidate. In worktree mode the canonical checkout may therefore have no writer until a session stays behind or claims explicitly. Child and forked sessions are cached but never claim their own role.
 6. `session.deleted` clears the writer and, by default, promotes the most recently updated remaining top-level session. A session moved to a worktree is forgotten by the canonical manager, and a writer that leaves is replaced.
 7. A `tool.execute.before` hook checks every tool call. Read-only sessions are blocked from `write`, `edit`, `patch`, `execute` (Code Mode), image generation, subagents, and other mutating tools. Shell is governed by the `shell` policy.
 8. The `writer` tool lets any canonical session inspect the current role, claim it, or release it. It is a direct tool, not Code Mode: read-only sessions can call it even though `execute` is blocked.
@@ -215,6 +215,10 @@ Set `logLevel: "debug"` with a `logFile` to collect decision traces for tuning:
 - `writer session.*` and `worktree session.*` — how each lifecycle event was routed.
 - `ensure ...`, `creating worktree`, `branch attached`, `worktree created`, and `worktree copy complete` — worktree steps and timings.
 - `worktree adoption` — skipped-adoption counts by reason at startup.
+- `worktree reconciliation complete` — records after startup, with `active`, `moved`, `removed`, `dropped`, and `adopted` counts.
+- `stopped` — `uptimeMs` and whether worktrees were active.
+
+Every line also carries `projectID`, `checkout`, and `pid`, so several checkouts and plugin processes can share one `logFile` and still be attributed. `writer session.moved` and `worktree session.moved` handle each distinct move once even though the host emits the event more than once, and events carrying another `projectID` are ignored. `worktree removed` reports `createdBranch` (the branch recorded at creation), which may differ from the branch after a manual rename.
 
 Debug adds one line per guarded tool call, so rotate or truncate `logFile`. The plugin log is separate from the host server log; for host-level diagnostics set `OPENCODE_LOG_LEVEL=DEBUG` and inspect `~/.local/share/opencode/log/opencode.log` (`role=server`).
 

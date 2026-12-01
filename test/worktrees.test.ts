@@ -152,7 +152,12 @@ test("a missing host worktree source disables isolation without blocking later p
     createWorktreeError: new Error("Worktree.SourceDirectoryNotFoundError"),
   })
   const { logger, entries } = memoryLogger()
-  const manager = createWorktreeManager(f.host, logger)
+  let unavailable = 0
+  const manager = createWorktreeManager(f.host, logger, {
+    onUnavailable: () => {
+      unavailable += 1
+    },
+  })
 
   await manager.ensure("ses_1")
   await manager.ensure("ses_1")
@@ -160,6 +165,7 @@ test("a missing host worktree source disables isolation without blocking later p
   assert.equal(f.worktreeCreateAttempts, 1)
   assert.equal(f.movedSessions.length, 0)
   assert.equal(f.getWorktreeState()?.records.length ?? 0, 0)
+  assert.equal(unavailable, 1)
   assert.equal(
     entries.some((entry) => entry.level === "error" && entry.message.includes("worktree isolation unavailable")),
     true,
@@ -401,6 +407,16 @@ test("startup debug logging summarizes adoption decisions", async () => {
   assert.equal(summary?.level, "debug")
   assert.equal(summary?.details?.adopted, 1)
   assert.deepEqual(summary?.details?.skipped, { "prefix-mismatch": 1 })
+
+  const complete = entries.find((entry) => entry.message === "worktree reconciliation complete")
+  assert.deepEqual(complete?.details, {
+    records: 1,
+    active: 0,
+    moved: 0,
+    removed: 0,
+    dropped: 0,
+    adopted: 1,
+  })
 })
 
 test("startup adopts an existing worktree and moves the canonical session into it", async () => {
@@ -485,4 +501,43 @@ test("session.created creates a worktree but child events are ignored", async ()
 
   assert.equal(f.createdWorktrees.length, 1)
   assert.equal(f.createdWorktrees[0]?.name, "session-ses_1")
+})
+
+test("a duplicated session.moved event is logged once", async () => {
+  const f = makeHost()
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+  const event: RelevantEvent = {
+    type: "session.moved",
+    data: { sessionID: "ses_x", location: { directory: "/worktrees/session-ses_x" } },
+  }
+
+  await manager.handle(event)
+  await manager.handle(event)
+
+  assert.equal(entries.filter((entry) => entry.message === "worktree session.moved").length, 1)
+})
+
+test("events from another project are ignored", async () => {
+  const f = makeHost({ sessions: [session("ses_1")] })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.handle({
+    type: "session.created",
+    data: { sessionID: "ses_1", projectID: "proj_2" },
+  })
+  await manager.handle({
+    type: "session.moved",
+    data: {
+      sessionID: "ses_1",
+      projectID: "proj_2",
+      location: { directory: "/worktrees/session-ses_1" },
+    },
+  })
+
+  assert.equal(f.createdWorktrees.length, 0)
+  assert.equal(f.movedSessions.length, 0)
+  assert.equal(entries.filter((entry) => entry.message === "worktree session.created").length, 0)
+  assert.equal(entries.filter((entry) => entry.message === "worktree session.moved").length, 0)
 })

@@ -466,7 +466,106 @@ test("debug logging records ignored lifecycle events", async () => {
   await manager.handle(deleted("ses_other"))
 
   assert.ok(entries.some((entry) => entry.message === "skipping child session"))
-  assert.ok(entries.some((entry) => entry.message === "deleted session was not the writer"))
+  assert.ok(entries.some((entry) => entry.message === "writer session.deleted"))
+  assert.equal(
+    entries.some((entry) => entry.message === "deleted session was not the writer"),
+    false,
+  )
+})
+
+test("worktree mode does not claim a newly created session that will move", async () => {
+  const f = makeHost()
+  const manager = createManager(f.host, silentLogger, { claimOnCreate: false })
+
+  await manager.handle(created("ses_1"))
+
+  assert.equal(f.getRecord(), undefined)
+  assert.equal(f.writes.length, 0)
+})
+
+test("creation claims can be re-enabled at runtime", async () => {
+  let allow = false
+  const f = makeHost()
+  const manager = createManager(f.host, silentLogger, { claimOnCreate: () => allow })
+
+  await manager.handle(created("ses_1"))
+  assert.equal(f.getRecord(), undefined)
+
+  allow = true
+  await manager.handle(created("ses_2"))
+  assert.equal(f.getRecord()?.writerSessionID, "ses_2")
+})
+
+test("startup still claims a canonical session when creation claims are disabled", async () => {
+  const f = makeHost({ sessions: [session("ses_1", { updatedAt: 1 })] })
+  const manager = createManager(f.host, silentLogger, { claimOnCreate: false })
+
+  await manager.start()
+  try {
+    assert.equal(f.getRecord()?.writerSessionID, "ses_1")
+  } finally {
+    manager.stop()
+  }
+})
+
+test("a duplicated session.moved event is handled once", async () => {
+  const f = makeHost({
+    record: recordFor("ses_1"),
+    sessions: [
+      session("ses_1", { updatedAt: 10 }),
+      session("ses_2", { updatedAt: 5 }),
+    ],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createManager(f.host, logger)
+  const event: RelevantEvent = {
+    type: "session.moved",
+    data: { sessionID: "ses_1", location: { directory: "/worktrees/session-ses_1" } },
+  }
+
+  await manager.handle(event)
+  await manager.handle(event)
+
+  assert.equal(f.getRecord()?.writerSessionID, "ses_2")
+  assert.equal(entries.filter((entry) => entry.message === "writer session.moved").length, 1)
+})
+
+test("events from another project are ignored", async () => {
+  const f = makeHost({ record: recordFor("ses_1"), sessions: [session("ses_1")] })
+  const manager = createManager(f.host, silentLogger)
+
+  await manager.handle({
+    type: "session.created",
+    data: { sessionID: "ses_other", projectID: "proj_2" },
+  })
+  await manager.handle({
+    type: "session.moved",
+    data: {
+      sessionID: "ses_1",
+      projectID: "proj_2",
+      location: { directory: "/worktrees/session-ses_1" },
+    },
+  })
+
+  assert.equal(f.sessions.has("ses_other"), false)
+  assert.equal(f.getRecord()?.writerSessionID, "ses_1")
+  assert.equal(f.writes.length, 0)
+})
+
+test("detaching a non-writer stays quiet", async () => {
+  const f = makeHost({
+    record: recordFor("ses_1"),
+    sessions: [session("ses_1"), session("ses_2")],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createManager(f.host, logger)
+
+  await manager.detach("ses_2")
+
+  assert.equal(
+    entries.some((entry) => entry.message === "detached session was not the writer"),
+    false,
+  )
 })
 
 test("guard enforces the read-only shell allowlist", async () => {

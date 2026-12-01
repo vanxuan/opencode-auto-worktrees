@@ -7,7 +7,7 @@ import {
   type ToolInfo,
   type ToolRegistration,
 } from "./adapter.js"
-import { compositeLogger, consoleLogger, fileLogger } from "./logger.js"
+import { compositeLogger, consoleLogger, fileLogger, withContext } from "./logger.js"
 import { createManager, WRITER_TOOL, type Manager } from "./manager.js"
 import { parseOptions } from "./options.js"
 import { resolveProjectOptions } from "./settings.js"
@@ -21,7 +21,7 @@ export {
   isReadOnlyShellCommand,
   splitShellSegments,
 } from "./guard.js"
-export { compositeLogger, consoleLogger, fileLogger, silentLogger } from "./logger.js"
+export { compositeLogger, consoleLogger, fileLogger, silentLogger, withContext } from "./logger.js"
 export { createManager, WRITER_TOOL, type Manager } from "./manager.js"
 export { DEFAULT_OPTIONS, parseOptions } from "./options.js"
 export {
@@ -127,21 +127,33 @@ export default Plugin.define({
 
   async setup(rawCtx) {
     const ctx = rawCtx as unknown as PluginContext
+    // Several checkouts and plugin processes can append to one logFile. Stamp
+    // every line with the instance identity so the file is attributable.
+    const context = {
+      projectID: ctx.location.project.id,
+      checkout: ctx.location.directory,
+      pid: process.pid,
+    }
     const bootstrapOptions = parseOptions(ctx.options)
-    const bootstrapLogger = bootstrapOptions.logFile
+    const bootstrapSink = bootstrapOptions.logFile
       ? compositeLogger(
           consoleLogger(bootstrapOptions.logLevel),
           fileLogger(bootstrapOptions.logLevel, bootstrapOptions.logFile),
         )
       : consoleLogger(bootstrapOptions.logLevel)
+    const bootstrapLogger = withContext(bootstrapSink, context)
     const options = await resolveProjectOptions(
       ctx.options,
       ctx.location.project.canonical,
       bootstrapLogger,
     )
-    const logger = options.logFile
-      ? compositeLogger(consoleLogger(options.logLevel), fileLogger(options.logLevel, options.logFile))
-      : consoleLogger(options.logLevel)
+    const logger = withContext(
+      options.logFile
+        ? compositeLogger(consoleLogger(options.logLevel), fileLogger(options.logLevel, options.logFile))
+        : consoleLogger(options.logLevel),
+      context,
+    )
+    const startedAt = Date.now()
 
     logger.debug("resolved", {
       directory: ctx.location.directory,
@@ -201,9 +213,11 @@ export default Plugin.define({
 
     try {
       const host = createHost(ctx, options)
-      manager = createManager(host, logger)
-      await manager.start()
 
+      // Detect worktree support before the writer manager starts. When
+      // worktrees are active a new canonical session is moved out almost
+      // immediately, so claiming the writer role first only produces a
+      // transient claim and a promotion scan with no candidate.
       let worktreesSupported = false
       if (options.worktrees.enabled) {
         worktreesSupported = await host.supportsWorktrees()
@@ -215,9 +229,18 @@ export default Plugin.define({
         }
       }
 
+      let isolationActive = worktreesSupported
+      manager = createManager(host, logger, { claimOnCreate: () => !isolationActive })
+      await manager.start()
+
       worktrees = worktreesSupported
         ? createWorktreeManager(host, logger, {
             onActivated: (sessionID) => manager?.detach(sessionID),
+            // Isolation failed at runtime: let new canonical sessions claim
+            // the writer role again instead of leaving them as readers.
+            onUnavailable: () => {
+              isolationActive = false
+            },
           })
         : undefined
 
@@ -276,7 +299,10 @@ export default Plugin.define({
       worktrees?.stop()
       manager?.stop()
       await disposeAll()
-      logger.debug("stopped")
+      logger.debug("stopped", {
+        uptimeMs: Date.now() - startedAt,
+        worktrees: worktrees !== undefined,
+      })
     }
   },
 })

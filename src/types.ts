@@ -113,6 +113,8 @@ export interface RelevantSessionCreated {
   readonly data: {
     readonly sessionID: string
     readonly parentID?: string
+    /** Owning project, when the host includes it; used to ignore other projects. */
+    readonly projectID?: string
     /** Location of the new session; used to ignore sessions in other checkouts. */
     readonly location?: { readonly directory?: string }
     readonly title?: string

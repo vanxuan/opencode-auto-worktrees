@@ -24,6 +24,8 @@ export function consoleLogger(level: LogLevel): Logger {
   return {
     debug: (message, details) => emit("debug", "debug", message, details),
     info: (message, details) => emit("info", "info", message, details),
+    // Warnings surface at every level except `silent`: they flag degraded
+    // behavior that an error-only log should still show.
     warn: (message, details) => emit("error", "warn", message, details),
     error: (message, details) => emit("error", "error", message, details),
   }
@@ -47,6 +49,8 @@ export function fileLogger(level: LogLevel, path: string): Logger {
   return {
     debug: (message, details) => emit("debug", "debug", message, details),
     info: (message, details) => emit("info", "info", message, details),
+    // Warnings surface at every level except `silent`: they flag degraded
+    // behavior that an error-only log should still show.
     warn: (message, details) => emit("error", "warn", message, details),
     error: (message, details) => emit("error", "error", message, details),
   }
@@ -57,6 +61,22 @@ export function compositeLogger(...loggers: readonly Logger[]): Logger {
   const call = (method: Level) => (message: string, details?: Record<string, unknown>) => {
     for (const logger of loggers) logger[method](message, details)
   }
+  return {
+    debug: call("debug"),
+    info: call("info"),
+    warn: call("warn"),
+    error: call("error"),
+  }
+}
+
+/**
+ * Attach stable instance context to every line. A shared `logFile` is
+ * otherwise impossible to attribute when several checkouts and plugin
+ * processes append to it. Per-line details win on key collisions.
+ */
+export function withContext(logger: Logger, context: Record<string, unknown>): Logger {
+  const call = (method: Level) => (message: string, details?: Record<string, unknown>) =>
+    logger[method](message, { ...context, ...details })
   return {
     debug: call("debug"),
     info: call("info"),

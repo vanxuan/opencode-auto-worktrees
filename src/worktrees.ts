@@ -14,6 +14,12 @@ export interface WorktreeManagerHooks {
    * canonical writer manager uses this to forget a writer that left.
    */
   onActivated?(sessionID: string): Promise<void> | void
+  /**
+   * Called when the host has no worktree source for this checkout, so
+   * isolation is disabled for this process and sessions share the canonical
+   * checkout. The writer manager re-enables creation claims.
+   */
+  onUnavailable?(): void
 }
 
 export interface WorktreeManager {
@@ -76,6 +82,8 @@ export function createWorktreeManager(
 ): WorktreeManager {
   const controller = new AbortController()
   const records = new Map<string, WorktreeRecord>()
+  /** Last handled move target per session, to drop duplicate host events. */
+  const lastMove = new Map<string, string | undefined>()
 
   let ready: Promise<void> | undefined
   let started = false
@@ -128,6 +136,16 @@ export function createWorktreeManager(
     }
   }
 
+  /** Tell the writer manager that isolation is off, so new sessions may claim. */
+  function unavailable(): void {
+    if (!hooks.onUnavailable) return
+    try {
+      hooks.onUnavailable()
+    } catch (error) {
+      logger.error("worktree availability hook failed", { error: String(error) })
+    }
+  }
+
   function activeRecord(record: WorktreeRecord): WorktreeRecord {
     const { error: _error, ...rest } = record
     return { ...rest, state: "active", updatedAt: Date.now() }
@@ -169,7 +187,9 @@ export function createWorktreeManager(
         sessionID: record.sessionID,
         directory: record.directory,
         why,
-        branch: record.branch ?? null,
+        // The branch recorded at creation time. Operators can rename the
+        // branch later, so this is not necessarily the live branch.
+        createdBranch: record.branch ?? null,
       })
     } catch (error) {
       const failed: WorktreeRecord = {
@@ -189,13 +209,18 @@ export function createWorktreeManager(
   }
 
   /** Retry moves for records that already existed and remove orphaned worktrees. */
-  async function reconcile(): Promise<void> {
+  async function reconcile(): Promise<{
+    active: number
+    moved: number
+    removed: number
+    dropped: number
+  }> {
+    let active = 0
+    let moved = 0
+    let removed = 0
+    let dropped = 0
+
     for (const record of [...records.values()]) {
-      logger.debug("reconciling worktree record", {
-        sessionID: record.sessionID,
-        directory: record.directory,
-        state: record.state,
-      })
       let session: SessionSummary | undefined
       try {
         session = await host.getSessionAnywhere(record.sessionID)
@@ -212,11 +237,13 @@ export function createWorktreeManager(
 
       if (!session) {
         await removeRecord(record, "session-missing")
+        removed += 1
         continue
       }
 
       if (record.state === "removing") {
         await removeRecord(record, "retry-removal")
+        removed += 1
         continue
       }
 
@@ -227,10 +254,12 @@ export function createWorktreeManager(
           sessionID: record.sessionID,
           directory: record.directory,
         })
+        dropped += 1
         continue
       }
 
       if (session.directory === record.directory) {
+        const previousState = record.state
         if (record.state !== "active") {
           records.set(record.sessionID, activeRecord(record))
           await persist()
@@ -238,9 +267,11 @@ export function createWorktreeManager(
         logger.debug("worktree record already active", {
           sessionID: record.sessionID,
           directory: record.directory,
+          state: previousState,
         })
         // Also reconcile a stale canonical writer after a restart.
         await activated(record.sessionID)
+        active += 1
         continue
       }
 
@@ -264,6 +295,7 @@ export function createWorktreeManager(
             sessionID: record.sessionID,
             directory: record.directory,
           })
+          moved += 1
         } catch (error) {
           const failed: WorktreeRecord = {
             ...record,
@@ -287,18 +319,21 @@ export function createWorktreeManager(
         sessionDirectory: session.directory ?? null,
       })
       await removeRecord(record, "session-moved")
+      removed += 1
     }
+
+    return { active, moved, removed, dropped }
   }
 
   /**
    * Recover worktrees whose state document was lost. The name prefix and
    * session id are enough to re-establish ownership when the session agrees.
    */
-  async function adopt(discovered: readonly WorktreeSummary[]): Promise<void> {
+  async function adopt(discovered: readonly WorktreeSummary[]): Promise<number> {
     const prefix = sanitizePrefix(host.options.worktrees.namePrefix.trim())
     if (!prefix) {
       logger.debug("worktree adoption skipped", { reason: "empty-name-prefix" })
-      return
+      return 0
     }
 
     const known = new Set([...records.values()].map((record) => record.directory))
@@ -408,6 +443,7 @@ export function createWorktreeManager(
       adopted,
       skipped,
     })
+    return adopted
   }
 
   async function ensureUnlocked(sessionID: string): Promise<void> {
@@ -553,6 +589,7 @@ export function createWorktreeManager(
     } catch (error) {
       if (isSourceDirectoryNotFound(error)) {
         worktreesUnavailable = true
+        unavailable()
         logger.error(
           "worktree isolation unavailable: the host has no worktree source for this checkout; " +
             "sessions will share the canonical checkout",
@@ -716,6 +753,7 @@ export function createWorktreeManager(
     logger.debug("worktree support", { directory: host.directory, supported })
     if (!supported) {
       worktreesUnavailable = true
+      unavailable()
       logger.warn(
         "worktrees disabled: canonical checkout is not a Git work tree; using shared-checkout writer coordination",
         { directory: host.directory },
@@ -753,9 +791,13 @@ export function createWorktreeManager(
       logger.warn("failed to list worktrees", { error: String(error) })
     }
 
-    await reconcile()
-    await adopt(discovered)
-    logger.debug("worktree reconciliation complete", { records: records.size })
+    const summary = await reconcile()
+    const adopted = await adopt(discovered)
+    logger.debug("worktree reconciliation complete", {
+      records: records.size,
+      ...summary,
+      adopted,
+    })
 
     if (!host.options.worktrees.seedOnStart) return
 
@@ -791,6 +833,7 @@ export function createWorktreeManager(
     await ensureReady()
 
     if (event.type === "session.created") {
+      if (event.data.projectID && event.data.projectID !== host.projectID) return
       const directory = event.data.location?.directory
       if (directory && directory !== host.directory) {
         logger.debug("worktree session.created", {
@@ -820,6 +863,7 @@ export function createWorktreeManager(
 
     if (event.type === "session.deleted") {
       await serialize(async () => {
+        lastMove.delete(event.data.sessionID)
         const record = records.get(event.data.sessionID)
         logger.debug("worktree session.deleted", {
           sessionID: event.data.sessionID,
@@ -832,8 +876,14 @@ export function createWorktreeManager(
     }
 
     await serialize(async () => {
-      const record = records.get(event.data.sessionID)
+      if (event.data.projectID && event.data.projectID !== host.projectID) return
       const directory = event.data.location?.directory
+      // The host emits the same move more than once; handle it only once.
+      if (lastMove.has(event.data.sessionID) && lastMove.get(event.data.sessionID) === directory) {
+        return
+      }
+      lastMove.set(event.data.sessionID, directory)
+      const record = records.get(event.data.sessionID)
       const action =
         !record || record.state === "removing" || directory !== record.directory
           ? "ignore"

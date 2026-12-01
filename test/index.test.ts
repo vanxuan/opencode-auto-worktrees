@@ -313,6 +313,16 @@ test("debug logging records resolved setup and guard decisions", async (t) => {
         line.role === "writer",
     ),
   )
+  // Every line carries the instance identity, so a log shared by several
+  // checkouts and processes can be attributed.
+  assert.ok(
+    lines.every(
+      (line) =>
+        line.projectID === "proj_1" &&
+        line.checkout === root &&
+        typeof line.pid === "number",
+    ),
+  )
 })
 
 test("worktree mode registers the guard, writer tool, and prompt hook, then cleans up", async () => {

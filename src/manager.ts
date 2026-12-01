@@ -31,6 +31,15 @@ export interface Manager {
   guard(input: { sessionID: string; tool: string; input: unknown }): Promise<void>
 }
 
+export interface ManagerHooks {
+  /**
+   * Whether a newly created top-level session may claim the writer. A
+   * function is evaluated per event so a runtime worktree failure can
+   * re-enable claims. Defaults to `true`.
+   */
+  readonly claimOnCreate?: boolean | (() => boolean)
+}
+
 function isTopLevel(session: SessionSummary): boolean {
   return !session.parentID
 }
@@ -40,11 +49,17 @@ function isEligible(session: SessionSummary): boolean {
   return isTopLevel(session) && !session.archived
 }
 
-export function createManager(host: Host, logger: Logger): Manager {
+export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = {}): Manager {
   const controller = new AbortController()
   const sessions = new Map<string, SessionSummary>()
   /** `null` means "known top-level"; a missing entry means "not fetched yet". */
   const parents = new Map<string, string | null>()
+  /** Last handled move target per session, to drop duplicate host events. */
+  const lastMove = new Map<string, string | undefined>()
+  const allowsCreateClaim =
+    typeof hooks.claimOnCreate === "function"
+      ? hooks.claimOnCreate
+      : () => hooks.claimOnCreate !== false
 
   let record: WriterRecord | undefined
   let ready: Promise<void> | undefined
@@ -336,10 +351,9 @@ export function createManager(host: Host, logger: Logger): Manager {
       sessions.delete(sessionID)
       parents.delete(sessionID)
 
-      if (record?.writerSessionID !== sessionID) {
-        logger.debug("detached session was not the writer", { sessionID })
-        return
-      }
+      // Most detach calls come from worktree reconciliation for sessions that
+      // were never the writer. That is the normal steady state, so stay quiet.
+      if (record?.writerSessionID !== sessionID) return
 
       await safeWrite({
         directory: host.directory,
@@ -425,6 +439,15 @@ export function createManager(host: Host, logger: Logger): Manager {
       })
       return
     }
+    // A session that is about to move into a worktree must not take the
+    // canonical writer role: it would release it moments later and trigger a
+    // promotion scan that can never find a candidate.
+    if (!allowsCreateClaim()) {
+      logger.debug("worktrees active; not claiming a session that will be isolated", {
+        sessionID: data.sessionID,
+      })
+      return
+    }
     if (!host.options.autoClaim) {
       logger.debug("autoClaim disabled; not claiming new session", { sessionID: data.sessionID })
       return
@@ -448,10 +471,10 @@ export function createManager(host: Host, logger: Logger): Manager {
   async function handleDeleted(sessionID: string): Promise<void> {
     sessions.delete(sessionID)
     parents.delete(sessionID)
-    if (record?.writerSessionID !== sessionID) {
-      logger.debug("deleted session was not the writer", { sessionID })
-      return
-    }
+    lastMove.delete(sessionID)
+    // `handle` already records the event; a second "not the writer" line for
+    // every deletion is noise.
+    if (record?.writerSessionID !== sessionID) return
 
     await serialize(async () => {
       if (record?.writerSessionID !== sessionID) return
@@ -495,11 +518,21 @@ export function createManager(host: Host, logger: Logger): Manager {
   async function handle(event: RelevantEvent): Promise<void> {
     await ensureReady()
     if (event.type === "session.created") {
+      // Every project's plugin instance receives every event. Ignore events
+      // that carry a different project so a shared server or container cannot
+      // make one checkout claim another project's sessions.
+      if (event.data.projectID && event.data.projectID !== host.projectID) return
       await handleCreated(event)
       return
     }
     if (event.type === "session.moved") {
+      if (event.data.projectID && event.data.projectID !== host.projectID) return
       const location = event.data.location?.directory
+      // The host emits the same move more than once; handle it only once.
+      if (lastMove.has(event.data.sessionID) && lastMove.get(event.data.sessionID) === location) {
+        return
+      }
+      lastMove.set(event.data.sessionID, location)
       logger.debug("writer session.moved", {
         sessionID: event.data.sessionID,
         directory: location ?? null,
