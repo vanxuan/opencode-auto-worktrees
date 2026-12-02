@@ -130,7 +130,8 @@ If you prefer to register the plugin in the global config instead, the same cano
 | `worktrees.branchPrefix` | string | `"session/"` | Branch name prefix. The session ID is appended and the result is sanitized. |
 | `worktrees.baseBranch` | string | unset | Starting ref for new worktrees. Omit to start from the canonical checkout's `HEAD`. |
 | `worktrees.copyFiles` | string[] | `[]` | Files or glob patterns, relative to the canonical checkout, copied into each newly created worktree. Supports `*`, `**`, `?`, and character classes; ignored and uncommitted files are included. |
-| `worktrees.forceRemove` | boolean | `true` | Pass `force` when removing a worktree for a deleted session. This discards uncommitted changes. |
+| `worktrees.forceRemove` | boolean | `true` | Pass `force` when removing a worktree for a deleted session. This discards uncommitted changes; removal logs a warning with the dirty file count when Git reports any. |
+| `worktrees.deleteBranches` | boolean | `false` | After removing a worktree, delete the branch recorded at creation when it is merged into `baseBranch` (or the canonical `HEAD`). Unmerged, renamed, or checked-out branches stay in place. |
 | `worktrees.seedOnStart` | boolean | `false` | At startup, eagerly move existing top-level canonical sessions into worktrees (otherwise they move on their next prompt). |
 | `logLevel` | `"silent"` \| `"error"` \| `"info"` \| `"debug"` | `"error"` | Plugin log verbosity. `debug` adds per-call guard and lifecycle decision traces. |
 | `logFile` | string | unset | Optional JSON-lines diagnostics file; the host does not capture plugin console output. |
@@ -148,10 +149,11 @@ What happens:
 - The plugin creates the worktree through the host API, optionally runs `git -C <worktree> switch -c <branch>`, then calls `session.move`. A prompt hook repeats this check and fails closed if the worktree cannot be created or the move fails, so a turn does not silently run in the canonical checkout.
 - When `worktrees.copyFiles` is non-empty, matching files are copied from the canonical checkout into the new worktree before `session.move`. Patterns are relative to the checkout, support `*`, `**`, `?`, and character classes, and include ignored or uncommitted files. Absolute paths, `..`, and `.git` paths are rejected; missing patterns and copy failures are logged and do not block the move.
 - The session-to-worktree mapping is persisted in `ctx.storage`. At startup the plugin reconciles it, retries pending moves and removals, and adopts existing worktrees whose state was lost when their name and session agree.
-- On `session.deleted`, the worktree is removed. `forceRemove` defaults to `true`, so uncommitted changes and untracked files (including copied config) are discarded. With `forceRemove: false`, a dirty worktree fails removal, the record stays in a retryable `removing` state, and startup tries again.
+- On `session.deleted`, the worktree is removed. Before removal the plugin counts Git-visible dirty files (tracked changes and non-ignored untracked files) and warns before discarding them. `forceRemove` defaults to `true`, so those changes are discarded. With `forceRemove: false`, a dirty worktree fails removal, the record stays in a retryable `removing` state, and startup tries again. Ignored files such as copied `.env` are not counted; the warning covers tracked and untracked work.
+- With `deleteBranches: true`, the branch recorded at creation is deleted after the worktree is removed, but only when it is merged into `baseBranch` (or the canonical `HEAD`). Unmerged, renamed, or checked-out branches are left in place.
 - A moved session is removed from canonical writer coordination. If it was the writer, the plugin clears the role and promotes another canonical session when `autoPromote` is enabled.
 
-Worktrees share the Git object database but not the working tree, index, uncommitted changes, ignored files, `.env`, installed dependencies, or build output. Commit or stash work that the new session needs before it moves. Use `worktrees.copyFiles` for local config such as `opencode.jsonc` or `.env`, and OpenCode's project startup script for dependencies or generated files. Branches created by the plugin are not deleted when the worktree is removed, so commits remain reachable; delete them manually when no longer needed.
+Worktrees share the Git object database but not the working tree, index, uncommitted changes, ignored files, `.env`, installed dependencies, or build output. Commit or stash work that the new session needs before it moves. Use `worktrees.copyFiles` for local config such as `opencode.jsonc` or `.env`, and OpenCode's project startup script for dependencies or generated files. Branches created by the plugin are not deleted by default, so commits remain reachable; enable `deleteBranches` or delete them manually when no longer needed.
 
 A worktree is outside the canonical checkout, so OpenCode's `external_directory` permission can apply to tools that run there. If the configured worktree parent prompts on every tool call, add an `external_directory` allow rule for that parent.
 
@@ -172,7 +174,7 @@ Claiming is cooperative: it does not interrupt another session that is already m
 - Unknown custom or MCP tools are allowed by default. Add their names to `blockedTools` if they can modify state.
 - The guard only governs the canonical checkout. Worktree sessions are isolated by the worktree, not by a per-worktree writer role.
 - Worktree creation is fail-closed. If Git, the worktree directory, or `session.move` fails, the prompt is rejected instead of silently running in the shared checkout. The exception is `Worktree.SourceDirectoryNotFoundError` (a non-Git checkout): isolation is disabled and the session continues under the writer guard. Inspect the plugin log for the cause.
-- Worktree removal does not merge or delete branches. Commits on a branch created by the plugin remain after the worktree is removed; detached worktrees can lose commits when removed.
+- Worktree removal does not merge or delete branches by default. Commits on a branch created by the plugin remain after the worktree is removed; detached worktrees can lose commits when removed. With `deleteBranches: true`, the plugin deletes the branch recorded at creation only after confirming it is merged into `baseBranch`; renamed branches are left in place.
 - The writer record is per project and checkout directory. Two locations in the same project do not share a writer.
 - If durable storage fails, the in-memory role is kept for the current process and the failure is logged. `claim` and `release` surface storage failures to the caller.
 - If the writer disappears without a delete event, the next startup or `session.created` event replaces it. `writerSessionID` pins a live session but does not protect against that session being deleted.
@@ -210,15 +212,16 @@ Set `logLevel: "debug"` with a `logFile` to collect decision traces for tuning:
 
 - `resolved` — effective options and directories at setup.
 - `project settings loaded` — the per-member settings file and its keys.
-- `writer state` / `session inventory` — startup restoration and eligible-session counts.
+- `writer state` — `loaded` (a record was read, including a release tombstone), `hasWriter`, and the stored reason. `session inventory` — canonical session and eligible counts.
 - `guard decision` — one line per tool call with the session, tool, role (`writer`, `reader`, `outside-checkout`, or `writer-tool`), and allow/deny reason.
 - `writer session.*` and `worktree session.*` — how each lifecycle event was routed.
-- `ensure ...`, `creating worktree`, `branch attached`, `worktree created`, and `worktree copy complete` - worktree steps and timings. `ensure skipped` with reason `session-move-not-visible` means the host still reported the canonical directory right after a completed move; skipping the redundant move avoids a duplicate location switch in the session.
-- `worktree adoption` — skipped-adoption counts by reason at startup.
-- `worktree reconciliation complete` — records after startup, with `active`, `moved`, `removed`, `dropped`, and `adopted` counts.
+- `ensure ...`, `creating worktree`, `branch attached`, `worktree created`, and `worktree copy complete` - worktree steps. `worktree created` reports `createMs`; `session moved to worktree` reports `createMs`, `moveMs`, and `totalMs`. `ensure skipped` with reason `session-move-not-visible` means the host still reported the canonical directory right after a completed move; skipping the redundant move avoids a duplicate location switch in the session.
+- `worktree adoption` — only when a worktree was adopted or a non-routine skip occurred. Routine `known`, `canonical`, and `prefix-mismatch` skips are reflected in the startup summary instead.
+- `worktree reconciliation complete` — the single startup summary: `records`, `active`, `pending`, `removing`, `moved`, `removed`, `dropped`, `discovered`, `adopted`, and `durationMs`.
+- `worktree removed` — `dirtyFiles`, `createdBranch`, and `deletedBranch` (`null` when cleanup was not attempted). `removing a dirty worktree; uncommitted changes will be discarded` or `worktree has uncommitted changes; removal may fail` warns before a dirty removal; `deleted worktree branch` / `worktree branch left in place` report cleanup.
 - `stopped` — `uptimeMs` and whether worktrees were active.
 
-Every line also carries `projectID`, `checkout`, and `pid`, so several checkouts and plugin processes can share one `logFile` and still be attributed. `writer session.moved` and `worktree session.moved` handle each distinct move once even though the host emits the event more than once, and events carrying another `projectID` are ignored. `worktree removed` reports `createdBranch` (the branch recorded at creation), which may differ from the branch after a manual rename.
+Every line also carries `projectID`, `checkout`, and `pid`, so several checkouts and plugin processes can share one `logFile` and still be attributed. `writer session.moved` and `worktree session.moved` handle each distinct move once even though the host emits the event more than once, and events carrying another `projectID` are ignored. `skipped: isolated checkout` and `no canonical session available to claim writer` are debug lines: both describe the normal steady state when every session is already isolated.
 
 Debug adds one line per guarded tool call, so rotate or truncate `logFile`. The plugin log is separate from the host server log; for host-level diagnostics set `OPENCODE_LOG_LEVEL=DEBUG` and inspect `~/.local/share/opencode/log/opencode.log` (`role=server`).
 

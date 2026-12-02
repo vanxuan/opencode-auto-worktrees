@@ -324,6 +324,43 @@ export function createHost(ctx: PluginContext, options: Options): Host {
       await execFileAsync("git", ["-C", worktreeDirectory, "switch", "-c", branch])
     },
 
+    async countDirtyFiles(worktreeDirectory) {
+      try {
+        const { stdout } = await execFileAsync(
+          "git",
+          ["-C", worktreeDirectory, "status", "--porcelain=v1", "--untracked-files=normal"],
+          { maxBuffer: 4 * 1024 * 1024 },
+        )
+        return stdout.split(/\r?\n/).filter((line) => line.trim().length > 0).length
+      } catch {
+        // A missing checkout or a Git failure must not block removal; the
+        // caller reports `dirtyFiles: null` and proceeds.
+        return undefined
+      }
+    },
+
+    async deleteBranch(input) {
+      try {
+        const base = input.baseBranch ?? "HEAD"
+        const { stdout } = await execFileAsync("git", [
+          "-C",
+          directory,
+          "for-each-ref",
+          `--merged=${base}`,
+          "--format=%(refname:short)",
+          `refs/heads/${input.branch}`,
+        ])
+        if (stdout.trim() !== input.branch) return false
+        // The branch is merged into the configured base. `-D` is safe here and
+        // works even when the canonical HEAD is behind that base. Git still
+        // refuses to delete a branch checked out in another worktree.
+        await execFileAsync("git", ["-C", directory, "branch", "-D", input.branch])
+        return true
+      } catch {
+        return false
+      }
+    },
+
     async removeWorktree(input) {
       try {
         await ctx.worktree.remove(input)

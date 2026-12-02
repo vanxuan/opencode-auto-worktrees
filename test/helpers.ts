@@ -51,6 +51,12 @@ export interface MakeHostInput {
   /** Fail only this branch name, so the fallback branch can succeed. */
   branchFailFor?: string
   removeWorktreeError?: Error
+  /** Dirty files reported by the fake worktree status check. */
+  dirtyFiles?: number
+  dirtyFilesByDirectory?: Record<string, number>
+  dirtyFileError?: Error
+  branchDeleteResult?: boolean
+  branchDeleteError?: Error
   moveError?: Error
   copyFilesError?: Error
 }
@@ -72,6 +78,7 @@ export function makeHost(input: MakeHostInput = {}) {
     []
   let worktreeCreateAttempts = 0
   const branches: { directory: string; branch: string }[] = []
+  const deletedBranches: { directory: string; branch: string; baseBranch?: string }[] = []
   const removedWorktrees: { projectID: string; directory: string; force: boolean }[] = []
   const movedSessions: { sessionID: string; directory: string }[] = []
   const copyFilesCalls: { destinationDirectory: string; patterns: readonly string[] }[] = []
@@ -160,6 +167,15 @@ export function makeHost(input: MakeHostInput = {}) {
       branches.push({ directory, branch })
       sequence.push("branch")
     },
+    async countDirtyFiles(worktreeDirectory) {
+      if (input.dirtyFileError) throw input.dirtyFileError
+      return input.dirtyFilesByDirectory?.[worktreeDirectory] ?? input.dirtyFiles ?? 0
+    },
+    async deleteBranch(deleteInput) {
+      deletedBranches.push(deleteInput)
+      if (input.branchDeleteError) throw input.branchDeleteError
+      return input.branchDeleteResult ?? true
+    },
     async removeWorktree(removeInput) {
       if (input.removeWorktreeError) throw input.removeWorktreeError
       removedWorktrees.push(removeInput)
@@ -196,6 +212,7 @@ export function makeHost(input: MakeHostInput = {}) {
       return worktreeCreateAttempts
     },
     branches,
+    deletedBranches,
     removedWorktrees,
     movedSessions,
     copyFilesCalls,

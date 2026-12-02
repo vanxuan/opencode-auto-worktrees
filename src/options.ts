@@ -17,6 +17,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
     branchPrefix: "session/",
     copyFiles: Object.freeze([]),
     forceRemove: true,
+    deleteBranches: false,
     seedOnStart: false,
   }),
   logLevel: "error",
@@ -71,6 +72,7 @@ function worktreeOptions(raw: unknown): WorktreeOptions {
     branchPrefix,
     copyFiles: stringList(input.copyFiles),
     forceRemove: boolean(input.forceRemove, DEFAULT_OPTIONS.worktrees.forceRemove),
+    deleteBranches: boolean(input.deleteBranches, DEFAULT_OPTIONS.worktrees.deleteBranches),
     seedOnStart: boolean(input.seedOnStart, DEFAULT_OPTIONS.worktrees.seedOnStart),
     ...(baseBranch ? { baseBranch } : {}),
   }

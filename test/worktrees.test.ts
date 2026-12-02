@@ -206,7 +206,8 @@ test("a missing host worktree source disables isolation without blocking later p
 
 test("session.deleted removes the worktree and clears the record", async () => {
   const f = makeHost({ sessions: [session("ses_1")] })
-  const manager = createWorktreeManager(f.host, memoryLogger().logger)
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
   await manager.ensure("ses_1")
 
   await manager.handle(deleted("ses_1"))
@@ -216,14 +217,20 @@ test("session.deleted removes the worktree and clears the record", async () => {
   ])
   assert.deepEqual(f.getWorktreeState()?.records, [])
   assert.equal(f.sessions.get("ses_1")?.directory, "/worktrees/session-ses_1")
+  assert.deepEqual(f.deletedBranches, [])
+  const removed = entries.find((entry) => entry.message === "worktree removed")
+  assert.equal(removed?.details?.dirtyFiles, 0)
+  assert.equal(removed?.details?.deletedBranch, null)
 })
 
-test("forceRemove false keeps the non-forced removal path", async () => {
+test("forceRemove false keeps the non-forced removal path and warns about dirt", async () => {
   const f = makeHost({
     sessions: [session("ses_1")],
     options: { worktrees: { forceRemove: false } },
+    dirtyFiles: 2,
   })
-  const manager = createWorktreeManager(f.host, memoryLogger().logger)
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
   await manager.ensure("ses_1")
 
   await manager.handle(deleted("ses_1"))
@@ -231,6 +238,101 @@ test("forceRemove false keeps the non-forced removal path", async () => {
   assert.deepEqual(f.removedWorktrees, [
     { projectID: "proj_1", directory: "/worktrees/session-ses_1", force: false },
   ])
+  const warning = entries.find(
+    (entry) => entry.level === "warn" && entry.message.includes("removal may fail"),
+  )
+  assert.equal(warning?.details?.dirtyFiles, 2)
+})
+
+test("dirty worktree removal warns and reports the discarded file count", async () => {
+  const f = makeHost({ sessions: [session("ses_1")], dirtyFiles: 3 })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+  await manager.ensure("ses_1")
+
+  await manager.handle(deleted("ses_1"))
+
+  const warning = entries.find(
+    (entry) => entry.level === "warn" && entry.message.includes("will be discarded"),
+  )
+  assert.equal(warning?.details?.dirtyFiles, 3)
+  const removed = entries.find((entry) => entry.message === "worktree removed")
+  assert.equal(removed?.details?.dirtyFiles, 3)
+  assert.equal(removed?.details?.deletedBranch, null)
+})
+
+test("an unavailable dirty check does not block removal", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1")],
+    dirtyFileError: new Error("git status failed"),
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+  await manager.ensure("ses_1")
+
+  await manager.handle(deleted("ses_1"))
+
+  assert.equal(f.getWorktreeState()?.records.length ?? 0, 0)
+  assert.equal(entries.some((entry) => entry.level === "warn" && entry.message.includes("dirty")), false)
+  const removed = entries.find((entry) => entry.message === "worktree removed")
+  assert.equal(removed?.details?.dirtyFiles, null)
+})
+
+test("deleteBranches removes the recorded branch after a merged removal", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1")],
+    options: { worktrees: { deleteBranches: true, baseBranch: "origin/main" } },
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+  await manager.ensure("ses_1")
+
+  await manager.handle(deleted("ses_1"))
+
+  assert.deepEqual(f.deletedBranches, [
+    { directory: "/project", branch: "session/ses_1", baseBranch: "origin/main" },
+  ])
+  assert.ok(entries.some((entry) => entry.message === "deleted worktree branch"))
+  const removed = entries.find((entry) => entry.message === "worktree removed")
+  assert.equal(removed?.details?.deletedBranch, true)
+})
+
+test("deleteBranches leaves an unmerged branch in place", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1")],
+    options: { worktrees: { deleteBranches: true } },
+    branchDeleteResult: false,
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+  await manager.ensure("ses_1")
+
+  await manager.handle(deleted("ses_1"))
+
+  assert.deepEqual(f.deletedBranches, [
+    { directory: "/project", branch: "session/ses_1" },
+  ])
+  assert.ok(entries.some((entry) => entry.message === "worktree branch left in place"))
+  const removed = entries.find((entry) => entry.message === "worktree removed")
+  assert.equal(removed?.details?.deletedBranch, false)
+})
+
+test("a branch deletion failure does not fail worktree removal", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1")],
+    options: { worktrees: { deleteBranches: true } },
+    branchDeleteError: new Error("branch locked"),
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+  await manager.ensure("ses_1")
+
+  await manager.handle(deleted("ses_1"))
+
+  assert.equal(f.getWorktreeState()?.records.length ?? 0, 0)
+  assert.ok(entries.some((entry) => entry.level === "warn" && entry.message.includes("delete worktree branch")))
+  const removed = entries.find((entry) => entry.message === "worktree removed")
+  assert.equal(removed?.details?.deletedBranch, false)
 })
 
 test("a failed removal keeps a retryable removing record", async () => {
@@ -441,14 +543,98 @@ test("startup debug logging summarizes adoption decisions", async () => {
   assert.deepEqual(summary?.details?.skipped, { "prefix-mismatch": 1 })
 
   const complete = entries.find((entry) => entry.message === "worktree reconciliation complete")
-  assert.deepEqual(complete?.details, {
+  const { durationMs, ...details } = complete?.details ?? {}
+  assert.equal(typeof durationMs, "number")
+  assert.deepEqual(details, {
     records: 1,
-    active: 0,
+    active: 1,
+    pending: 0,
+    removing: 0,
     moved: 0,
     removed: 0,
     dropped: 0,
+    discovered: 2,
     adopted: 1,
   })
+})
+
+test("startup logs one summary and no per-record already-active lines", async () => {
+  const f = makeHost({
+    sessions: [
+      session("ses_1", { directory: "/worktrees/session-ses_1" }),
+      session("ses_2", { directory: "/worktrees/session-ses_2" }),
+    ],
+    worktreeState: {
+      directory: "/project",
+      projectID: "proj_1",
+      records: [
+        {
+          sessionID: "ses_1",
+          projectID: "proj_1",
+          directory: "/worktrees/session-ses_1",
+          createdAt: 1,
+          updatedAt: 2,
+          state: "active",
+        },
+        {
+          sessionID: "ses_2",
+          projectID: "proj_1",
+          directory: "/worktrees/session-ses_2",
+          createdAt: 1,
+          updatedAt: 2,
+          state: "active",
+        },
+      ],
+    },
+    paths: ["/worktrees/session-ses_1", "/worktrees/session-ses_2"],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.start()
+  manager.stop()
+
+  assert.equal(
+    entries.some((entry) => entry.message === "worktree record already active"),
+    false,
+  )
+  const summaries = entries.filter((entry) => entry.message === "worktree reconciliation complete")
+  assert.equal(summaries.length, 1)
+  const { durationMs, ...details } = summaries[0]?.details ?? {}
+  assert.equal(typeof durationMs, "number")
+  assert.deepEqual(details, {
+    records: 2,
+    active: 2,
+    pending: 0,
+    removing: 0,
+    moved: 0,
+    removed: 0,
+    dropped: 0,
+    discovered: 0,
+    adopted: 0,
+  })
+  // The old boot block is gone; the summary carries its counts.
+  for (const removed of ["worktree support", "worktree state loaded", "worktree inventory", "worktree adoption"]) {
+    assert.equal(entries.some((entry) => entry.message === removed), false)
+  }
+})
+
+test("session moved reports separate create, move, and total timings", async () => {
+  const f = makeHost({ sessions: [session("ses_1")] })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.ensure("ses_1")
+
+  const created = entries.find((entry) => entry.message === "worktree created")
+  assert.equal(typeof created?.details?.createMs, "number")
+  assert.equal("durationMs" in (created?.details ?? {}), false)
+
+  const moved = entries.find((entry) => entry.message === "session moved to worktree")
+  assert.equal(typeof moved?.details?.createMs, "number")
+  assert.equal(typeof moved?.details?.moveMs, "number")
+  assert.equal(typeof moved?.details?.totalMs, "number")
+  assert.equal("durationMs" in (moved?.details ?? {}), false)
 })
 
 test("startup adopts an existing worktree and moves the canonical session into it", async () => {

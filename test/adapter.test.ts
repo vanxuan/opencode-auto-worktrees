@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -314,6 +315,53 @@ test("supportsWorktrees follows the canonical checkout's Git marker", async () =
     assert.equal(await host.supportsWorktrees(), false)
     mkdirSync(join(root, ".git"), { recursive: true })
     assert.equal(await host.supportsWorktrees(), true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("countDirtyFiles and deleteBranch use Git safely", async () => {
+  const root = mkdtempSync(join(tmpdir(), "auto-worktrees-git-"))
+  try {
+    execFileSync("git", ["init", "-b", "main"], { cwd: root, stdio: "ignore" })
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root })
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: root })
+    writeFileSync(join(root, "README.md"), "initial\n")
+    execFileSync("git", ["add", "README.md"], { cwd: root })
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: root, stdio: "ignore" })
+
+    const host = createHost(
+      context({
+        location: { directory: root, project: { id: "proj_1", canonical: root } },
+      }),
+      DEFAULT_OPTIONS,
+    )
+
+    assert.equal(await host.countDirtyFiles(root), 0)
+    writeFileSync(join(root, "dirty.txt"), "dirty\n")
+    assert.equal(await host.countDirtyFiles(root), 1)
+
+    execFileSync("git", ["branch", "session/merged"], { cwd: root })
+    assert.equal(
+      await host.deleteBranch({ directory: root, branch: "session/merged", baseBranch: "HEAD" }),
+      true,
+    )
+
+    execFileSync("git", ["switch", "-c", "session/unmerged"], { cwd: root, stdio: "ignore" })
+    writeFileSync(join(root, "work.txt"), "work\n")
+    execFileSync("git", ["add", "work.txt"], { cwd: root })
+    execFileSync("git", ["commit", "-m", "work"], { cwd: root, stdio: "ignore" })
+    execFileSync("git", ["switch", "main"], { cwd: root, stdio: "ignore" })
+
+    assert.equal(
+      await host.deleteBranch({ directory: root, branch: "session/unmerged", baseBranch: "HEAD" }),
+      false,
+    )
+    assert.equal(
+      await host.deleteBranch({ directory: root, branch: "session/missing", baseBranch: "HEAD" }),
+      false,
+    )
+    assert.equal(await host.countDirtyFiles(join(root, "missing")), undefined)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

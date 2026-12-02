@@ -19,6 +19,12 @@ export interface WorktreeOptions {
   readonly copyFiles: readonly string[]
   /** Pass `force` when removing a worktree for a deleted session. */
   readonly forceRemove: boolean
+  /**
+   * Delete the branch recorded at creation after a worktree is removed, but
+   * only when it is merged into `baseBranch` (or the canonical `HEAD`).
+   * Defaults to `false`, so commits stay reachable until explicitly cleaned up.
+   */
+  readonly deleteBranches: boolean
   /** At startup, move existing top-level sessions out of the canonical checkout. */
   readonly seedOnStart: boolean
 }
@@ -204,6 +210,20 @@ export interface Host {
     baseBranch?: string
   }): Promise<{ directory: string }>
   createBranch(directory: string, branch: string): Promise<void>
+  /**
+   * Count uncommitted and untracked files in a worktree, so removal can warn
+   * before discarding them. Returns `undefined` when the status is unknown.
+   */
+  countDirtyFiles(directory: string): Promise<number | undefined>
+  /**
+   * Delete a branch from the canonical checkout when it is merged into
+   * `baseBranch` (or the canonical `HEAD`). Returns whether it was deleted.
+   */
+  deleteBranch(input: {
+    directory: string
+    branch: string
+    baseBranch?: string
+  }): Promise<boolean>
   removeWorktree(input: { projectID: string; directory: string; force: boolean }): Promise<void>
   moveSession(input: { sessionID: string; directory: string }): Promise<void>
   /** Copy local files from this canonical checkout into a new worktree. */

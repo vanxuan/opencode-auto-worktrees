@@ -163,6 +163,59 @@ export function createWorktreeManager(
   }
 
   /**
+   * Count dirty files without blocking removal when the check is unavailable.
+   */
+  async function dirtyFileCount(record: WorktreeRecord): Promise<number | undefined> {
+    try {
+      return await host.countDirtyFiles(record.directory)
+    } catch (error) {
+      logger.debug("failed to inspect worktree status", {
+        sessionID: record.sessionID,
+        directory: record.directory,
+        error: String(error),
+      })
+      return undefined
+    }
+  }
+
+  /**
+   * Delete the branch recorded at creation when cleanup is enabled and the
+   * branch is merged. Returns `null` when deletion was not attempted.
+   */
+  async function cleanupBranch(record: WorktreeRecord): Promise<boolean | null> {
+    if (!host.options.worktrees.deleteBranches || !record.branch) return null
+    try {
+      const deleted = await host.deleteBranch({
+        directory: host.directory,
+        branch: record.branch,
+        ...(host.options.worktrees.baseBranch
+          ? { baseBranch: host.options.worktrees.baseBranch }
+          : {}),
+      })
+      if (deleted) {
+        logger.info("deleted worktree branch", {
+          sessionID: record.sessionID,
+          branch: record.branch,
+        })
+      } else {
+        logger.debug("worktree branch left in place", {
+          sessionID: record.sessionID,
+          branch: record.branch,
+          reason: "not-merged-or-unavailable",
+        })
+      }
+      return deleted
+    } catch (error) {
+      logger.warn("failed to delete worktree branch", {
+        sessionID: record.sessionID,
+        branch: record.branch,
+        error: String(error),
+      })
+      return false
+    }
+  }
+
+  /**
    * Remove a worktree and its record. A dirty worktree without `forceRemove`
    * leaves a `removing` record behind so startup can retry.
    */
@@ -178,12 +231,32 @@ export function createWorktreeManager(
     if (!(await host.pathExists(record.directory))) {
       records.delete(record.sessionID)
       await persist()
+      const deletedBranch = await cleanupBranch(record)
       logger.info("worktree directory already gone", {
         sessionID: record.sessionID,
         directory: record.directory,
         why,
+        createdBranch: record.branch ?? null,
+        deletedBranch,
       })
       return
+    }
+
+    const dirtyFiles = await dirtyFileCount(record)
+    if (dirtyFiles !== undefined && dirtyFiles > 0) {
+      if (host.options.worktrees.forceRemove) {
+        logger.warn("removing a dirty worktree; uncommitted changes will be discarded", {
+          sessionID: record.sessionID,
+          directory: record.directory,
+          dirtyFiles,
+        })
+      } else {
+        logger.warn("worktree has uncommitted changes; removal may fail", {
+          sessionID: record.sessionID,
+          directory: record.directory,
+          dirtyFiles,
+        })
+      }
     }
 
     try {
@@ -194,13 +267,16 @@ export function createWorktreeManager(
       })
       records.delete(record.sessionID)
       await persist()
+      const deletedBranch = await cleanupBranch(record)
       logger.info("worktree removed", {
         sessionID: record.sessionID,
         directory: record.directory,
         why,
+        dirtyFiles: dirtyFiles ?? null,
         // The branch recorded at creation time. Operators can rename the
         // branch later, so this is not necessarily the live branch.
         createdBranch: record.branch ?? null,
+        deletedBranch,
       })
     } catch (error) {
       const failed: WorktreeRecord = {
@@ -214,6 +290,7 @@ export function createWorktreeManager(
         sessionID: record.sessionID,
         directory: record.directory,
         why,
+        dirtyFiles: dirtyFiles ?? null,
         error: String(error),
       })
     }
@@ -221,12 +298,10 @@ export function createWorktreeManager(
 
   /** Retry moves for records that already existed and remove orphaned worktrees. */
   async function reconcile(): Promise<{
-    active: number
     moved: number
     removed: number
     dropped: number
   }> {
-    let active = 0
     let moved = 0
     let removed = 0
     let dropped = 0
@@ -270,19 +345,17 @@ export function createWorktreeManager(
       }
 
       if (session.directory === record.directory) {
-        const previousState = record.state
         if (record.state !== "active") {
           records.set(record.sessionID, activeRecord(record))
           await persist()
+          logger.debug("worktree record activated at startup", {
+            sessionID: record.sessionID,
+            directory: record.directory,
+            previousState: record.state,
+          })
         }
-        logger.debug("worktree record already active", {
-          sessionID: record.sessionID,
-          directory: record.directory,
-          state: previousState,
-        })
         // Also reconcile a stale canonical writer after a restart.
         await activated(record.sessionID)
-        active += 1
         continue
       }
 
@@ -333,18 +406,20 @@ export function createWorktreeManager(
       removed += 1
     }
 
-    return { active, moved, removed, dropped }
+    return { moved, removed, dropped }
   }
 
   /**
    * Recover worktrees whose state document was lost. The name prefix and
    * session id are enough to re-establish ownership when the session agrees.
    */
-  async function adopt(discovered: readonly WorktreeSummary[]): Promise<number> {
+  async function adopt(
+    discovered: readonly WorktreeSummary[],
+  ): Promise<{ adopted: number; skipped: Record<string, number> }> {
     const prefix = sanitizePrefix(host.options.worktrees.namePrefix.trim())
     if (!prefix) {
       logger.debug("worktree adoption skipped", { reason: "empty-name-prefix" })
-      return 0
+      return { adopted: 0, skipped: {} }
     }
 
     const known = new Set([...records.values()].map((record) => record.directory))
@@ -449,12 +524,19 @@ export function createWorktreeManager(
       }
     }
 
-    logger.debug("worktree adoption", {
-      discovered: discovered.length,
-      adopted,
-      skipped,
-    })
-    return adopted
+    // Routine skips (records we already know, the canonical checkout, and
+    // worktrees belonging to another project's prefix) happen on every start.
+    // Only surface adoption decisions that an operator may need to act on.
+    const routine = new Set(["known", "canonical", "prefix-mismatch"])
+    const noteworthy = Object.keys(skipped).filter((reason) => !routine.has(reason))
+    if (adopted > 0 || noteworthy.length > 0) {
+      logger.debug("worktree adoption", {
+        discovered: discovered.length,
+        adopted,
+        skipped,
+      })
+    }
+    return { adopted, skipped }
   }
 
   async function ensureUnlocked(sessionID: string): Promise<void> {
@@ -462,7 +544,7 @@ export function createWorktreeManager(
       logger.debug("ensure skipped", { sessionID, reason: "worktrees-unavailable" })
       return
     }
-    const startedAt = Date.now()
+    const ensureStartedAt = Date.now()
 
     let session: SessionSummary | undefined
     try {
@@ -613,6 +695,7 @@ export function createWorktreeManager(
       name,
       baseBranch: host.options.worktrees.baseBranch ?? null,
     })
+    const createStartedAt = Date.now()
     let created: { directory: string }
     try {
       created = await host.createWorktree({
@@ -639,11 +722,12 @@ export function createWorktreeManager(
       }
       throw new Error(`Failed to create worktree ${name} for session ${sessionID}: ${String(error)}`)
     }
+    const createMs = Date.now() - createStartedAt
 
     logger.debug("worktree created", {
       sessionID,
       directory: created.directory,
-      durationMs: Date.now() - startedAt,
+      createMs,
     })
 
     // Record the worktree before branch creation so a crash cannot leave an
@@ -752,6 +836,7 @@ export function createWorktreeManager(
       }
     }
 
+    const moveStartedAt = Date.now()
     try {
       await host.moveSession({ sessionID, directory: created.directory })
       movedAt.set(sessionID, Date.now())
@@ -772,6 +857,7 @@ export function createWorktreeManager(
         `Failed to move session ${sessionID} into worktree ${created.directory}: ${String(error)}`,
       )
     }
+    const moveMs = Date.now() - moveStartedAt
 
     const active = activeRecord(pending)
     records.set(sessionID, active)
@@ -781,13 +867,15 @@ export function createWorktreeManager(
       sessionID,
       directory: created.directory,
       branch: branch ?? null,
-      durationMs: Date.now() - startedAt,
+      createMs,
+      moveMs,
+      totalMs: Date.now() - ensureStartedAt,
     })
   }
 
   async function initialize(): Promise<void> {
+    const startedAt = Date.now()
     const supported = await host.supportsWorktrees()
-    logger.debug("worktree support", { directory: host.directory, supported })
     if (!supported) {
       worktreesUnavailable = true
       unavailable()
@@ -808,13 +896,7 @@ export function createWorktreeManager(
           })
         } else {
           for (const record of stored.records) records.set(record.sessionID, record)
-          logger.debug("worktree state loaded", {
-            directory: stored.directory,
-            records: stored.records.length,
-          })
         }
-      } else {
-        logger.debug("no worktree state; starting fresh", { directory: host.directory })
       }
     } catch (error) {
       logger.error("failed to read worktree state", { error: String(error) })
@@ -823,17 +905,33 @@ export function createWorktreeManager(
     let discovered: readonly WorktreeSummary[] = []
     try {
       discovered = await host.listWorktrees()
-      logger.debug("worktree inventory", { discovered: discovered.length })
     } catch (error) {
       logger.warn("failed to list worktrees", { error: String(error) })
     }
 
     const summary = await reconcile()
-    const adopted = await adopt(discovered)
+    const adoption = await adopt(discovered)
+
+    // One startup summary instead of a line per record and per phase. Active
+    // records are the normal case; the counts make a stuck pending/removing
+    // record visible without flooding the log on every reload.
+    let active = 0
+    let pending = 0
+    let removing = 0
+    for (const record of records.values()) {
+      if (record.state === "active") active += 1
+      else if (record.state === "pending-move") pending += 1
+      else removing += 1
+    }
     logger.debug("worktree reconciliation complete", {
       records: records.size,
+      active,
+      pending,
+      removing,
       ...summary,
-      adopted,
+      discovered: discovered.length,
+      adopted: adoption.adopted,
+      durationMs: Date.now() - startedAt,
     })
 
     if (!host.options.worktrees.seedOnStart) return

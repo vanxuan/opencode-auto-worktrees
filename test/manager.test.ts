@@ -56,6 +56,37 @@ test("startup claims the most recently updated top-level session", async () => {
   }
 })
 
+test("startup distinguishes a loaded record from an active writer", async () => {
+  const f = makeHost({
+    record: recordFor(undefined, "writer-moved"),
+    sessions: [],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createManager(f.host, logger)
+
+  await manager.start()
+  manager.stop()
+
+  const state = entries.find((entry) => entry.message === "writer state")
+  assert.equal(state?.level, "debug")
+  assert.deepEqual(state?.details, {
+    found: true,
+    loaded: true,
+    hasWriter: false,
+    writerSessionID: null,
+    reason: "writer-moved",
+  })
+
+  const noSession = entries.find(
+    (entry) => entry.message === "no canonical session available to claim writer",
+  )
+  assert.equal(noSession?.level, "debug")
+  assert.equal(
+    entries.some((entry) => entry.message === "no top-level session available to claim writer"),
+    false,
+  )
+})
+
 test("startup does not auto-claim after an explicit release", async () => {
   const f = makeHost({
     record: recordFor(undefined, "release"),

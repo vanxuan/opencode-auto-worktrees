@@ -15,9 +15,10 @@ test("worktrees are enabled by default", () => {
   assert.equal(parseOptions({ worktrees: { enabled: false } }).worktrees.enabled, false)
 })
 
-test("worktree copy patterns and force removal have safe defaults", () => {
+test("worktree copy patterns, force removal, and branch cleanup have safe defaults", () => {
   assert.deepEqual(DEFAULT_OPTIONS.worktrees.copyFiles, [])
   assert.equal(DEFAULT_OPTIONS.worktrees.forceRemove, true)
+  assert.equal(DEFAULT_OPTIONS.worktrees.deleteBranches, false)
   assert.deepEqual(
     parseOptions({
       worktrees: { copyFiles: [" opencode.json ", ".env*", "opencode.json", 5] },
@@ -25,6 +26,7 @@ test("worktree copy patterns and force removal have safe defaults", () => {
     ["opencode.json", ".env*"],
   )
   assert.equal(parseOptions({ worktrees: { forceRemove: false } }).worktrees.forceRemove, false)
+  assert.equal(parseOptions({ worktrees: { deleteBranches: true } }).worktrees.deleteBranches, true)
 })
 
 test("parseOptions keeps valid values", () => {
@@ -63,6 +65,7 @@ test("parseOptions keeps valid values", () => {
       branchPrefix: "session/",
       copyFiles: [],
       forceRemove: true,
+      deleteBranches: false,
       seedOnStart: false,
     },
   })
@@ -105,6 +108,7 @@ test("parseOptions validates nested worktree settings field by field", () => {
       baseBranch: "  main  ",
       copyFiles: [" opencode.json ", ".env*", "opencode.json"],
       forceRemove: false,
+      deleteBranches: true,
       seedOnStart: true,
     },
   })
@@ -116,6 +120,7 @@ test("parseOptions validates nested worktree settings field by field", () => {
     baseBranch: "main",
     copyFiles: ["opencode.json", ".env*"],
     forceRemove: false,
+    deleteBranches: true,
     seedOnStart: true,
   })
 
@@ -128,6 +133,7 @@ test("parseOptions validates nested worktree settings field by field", () => {
       baseBranch: 5,
       copyFiles: 5,
       forceRemove: null,
+      deleteBranches: "yes",
       seedOnStart: 0,
     },
   })

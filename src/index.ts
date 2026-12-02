@@ -178,6 +178,7 @@ export default Plugin.define({
         baseBranch: options.worktrees.baseBranch ?? null,
         copyFiles: options.worktrees.copyFiles,
         forceRemove: options.worktrees.forceRemove,
+        deleteBranches: options.worktrees.deleteBranches,
         seedOnStart: options.worktrees.seedOnStart,
       },
     })
@@ -191,7 +192,7 @@ export default Plugin.define({
     // canonical checkout. A worktree is already isolated; loading a second
     // writer role or creating nested worktrees there would be wrong.
     if (!isCanonicalLocation(ctx)) {
-      logger.info("skipped: isolated checkout", {
+      logger.debug("skipped: isolated checkout", {
         directory: ctx.location.directory,
         canonical: ctx.location.project.canonical,
       })

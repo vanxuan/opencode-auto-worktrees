@@ -205,7 +205,8 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
       }
       logger.debug("writer state", {
         found: stored !== undefined,
-        adopted: record !== undefined,
+        loaded: record !== undefined,
+        hasWriter: Boolean(record?.writerSessionID),
         writerSessionID: stored?.writerSessionID ?? null,
         reason: stored?.reason ?? null,
       })
@@ -277,7 +278,9 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
 
     const candidate = pickCandidate()
     if (!candidate) {
-      logger.info("no top-level session available to claim writer")
+      // In worktree mode every top-level session may be outside the canonical
+      // checkout; "no session" would be misleading. This is a normal state.
+      logger.debug("no canonical session available to claim writer")
       return
     }
 
