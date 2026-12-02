@@ -73,6 +73,38 @@ test("ensure creates a worktree, attaches a branch, and moves the session", asyn
   assert.ok(entries.some((entry) => entry.message === "ensure steady"))
 })
 
+test("a prompt right after the move does not repeat it when the lookup still reports canonical", async () => {
+  const f = makeHost({ sessions: [session("ses_1")] })
+  const { logger, entries } = memoryLogger()
+  let lookups = 0
+  const host = {
+    ...f.host,
+    // The host's session lookup can lag its own move: the prompt hook's
+    // ensure then still sees the canonical directory. It must trust the move
+    // that just completed instead of moving the session to where it is.
+    async getSessionAnywhere(sessionID: string) {
+      lookups += 1
+      if (lookups === 2) return session("ses_1", { directory: "/project" })
+      return f.host.getSessionAnywhere(sessionID)
+    },
+  }
+  const manager = createWorktreeManager(host, logger)
+
+  await manager.ensure("ses_1")
+  await manager.ensure("ses_1")
+
+  assert.deepEqual(f.movedSessions, [
+    { sessionID: "ses_1", directory: "/worktrees/session-ses_1" },
+  ])
+  assert.ok(
+    entries.some(
+      (entry) =>
+        entry.message === "ensure skipped" &&
+        entry.details?.reason === "session-move-not-visible",
+    ),
+  )
+})
+
 test("copies configured local files into a new worktree before moving the session", async () => {
   const f = makeHost({
     sessions: [session("ses_1")],

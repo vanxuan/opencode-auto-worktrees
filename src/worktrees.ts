@@ -67,6 +67,15 @@ function isOutsideCanonical(host: Host, session: SessionSummary): boolean {
 }
 
 /**
+ * How long a completed move is trusted over the host's session lookup. That
+ * lookup can still report the previous (canonical) directory when the prompt
+ * hook runs right after `session.created`; without this window the hook calls
+ * `session.move` again with the directory the session already has, and the
+ * host records a second location switch (a duplicate "Moved to" row).
+ */
+const MOVE_SETTLE_MS = 10_000
+
+/**
  * The host has no worktree source row for this checkout, which happens for
  * non-VCS directories. Retrying cannot help; degrade to shared-checkout
  * coordination instead of failing every prompt.
@@ -84,6 +93,8 @@ export function createWorktreeManager(
   const records = new Map<string, WorktreeRecord>()
   /** Last handled move target per session, to drop duplicate host events. */
   const lastMove = new Map<string, string | undefined>()
+  /** When this manager last completed a move, to ride out a stale lookup. */
+  const movedAt = new Map<string, number>()
 
   let ready: Promise<void> | undefined
   let started = false
@@ -529,10 +540,35 @@ export function createWorktreeManager(
         return
       }
 
+      // A lookup can lag the move that just happened: the first prompt's
+      // ensure would then move the session to where it already is, which the
+      // host records as a second location switch. Trust our own recent move
+      // for a short settling window instead of issuing a no-op move.
+      const activatedAt = movedAt.get(sessionID)
+      if (
+        record.state === "active" &&
+        session.directory === host.directory &&
+        activatedAt !== undefined &&
+        Date.now() - activatedAt < MOVE_SETTLE_MS
+      ) {
+        logger.debug("ensure skipped", {
+          sessionID,
+          reason: "session-move-not-visible",
+          directory: record.directory,
+        })
+        return
+      }
+
       const previousDirectory = session.directory ?? null
       if (session.directory !== record.directory) {
+        logger.debug("moving session into recorded worktree", {
+          sessionID,
+          directory: record.directory,
+          from: previousDirectory,
+        })
         try {
           await host.moveSession({ sessionID, directory: record.directory })
+          movedAt.set(sessionID, Date.now())
         } catch (error) {
           const failed: WorktreeRecord = {
             ...record,
@@ -718,6 +754,7 @@ export function createWorktreeManager(
 
     try {
       await host.moveSession({ sessionID, directory: created.directory })
+      movedAt.set(sessionID, Date.now())
     } catch (error) {
       const failed: WorktreeRecord = {
         ...pending,
@@ -864,6 +901,7 @@ export function createWorktreeManager(
     if (event.type === "session.deleted") {
       await serialize(async () => {
         lastMove.delete(event.data.sessionID)
+        movedAt.delete(event.data.sessionID)
         const record = records.get(event.data.sessionID)
         logger.debug("worktree session.deleted", {
           sessionID: event.data.sessionID,
