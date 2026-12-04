@@ -150,6 +150,7 @@ test("ensure skips child sessions and sessions already outside the canonical che
       session("ses_child", { parentID: "ses_parent" }),
       session("ses_manual", { directory: "/worktrees/manual" }),
     ],
+    paths: ["/worktrees/manual"],
   })
   const manager = createWorktreeManager(f.host, memoryLogger().logger)
 
@@ -722,7 +723,7 @@ test("session.created creates a worktree but child events are ignored", async ()
 })
 
 test("a duplicated session.moved event is logged once", async () => {
-  const f = makeHost()
+  const f = makeHost({ paths: ["/worktrees/session-ses_x"] })
   const { logger, entries } = memoryLogger()
   const manager = createWorktreeManager(f.host, logger)
   const event: RelevantEvent = {
@@ -758,4 +759,204 @@ test("events from another project are ignored", async () => {
   assert.equal(f.movedSessions.length, 0)
   assert.equal(entries.filter((entry) => entry.message === "worktree session.created").length, 0)
   assert.equal(entries.filter((entry) => entry.message === "worktree session.moved").length, 0)
+})
+
+test("ensure adopts a correctly named worktree when its record was lost", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/worktrees/session-ses_1" })],
+    paths: ["/worktrees/session-ses_1"],
+    worktrees: [{ directory: "/worktrees/session-ses_1", strategy: "git" }],
+  })
+  const { logger, entries } = memoryLogger()
+  const activated: string[] = []
+  const manager = createWorktreeManager(f.host, logger, {
+    onActivated: (sessionID) => {
+      activated.push(sessionID)
+    },
+  })
+
+  await manager.ensure("ses_1")
+
+  assert.equal(f.createdWorktrees.length, 0)
+  assert.equal(f.movedSessions.length, 0)
+  assert.deepEqual(activated, ["ses_1"])
+  const record = f.getWorktreeState()?.records[0]
+  assert.equal(record?.sessionID, "ses_1")
+  assert.equal(record?.directory, "/worktrees/session-ses_1")
+  assert.equal(record?.state, "active")
+  assert.ok(entries.some((entry) => entry.message === "adopted existing worktree"))
+})
+
+test("ensure recreates a worktree when the resumed session directory is missing", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/worktrees/session-ses_1" })],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.ensure("ses_1")
+
+  assert.equal(f.createdWorktrees.length, 1)
+  assert.deepEqual(f.movedSessions, [
+    { sessionID: "ses_1", directory: "/worktrees/session-ses_1" },
+  ])
+  assert.equal(f.getWorktreeState()?.records[0]?.state, "active")
+  assert.ok(
+    entries.some(
+      (entry) =>
+        entry.level === "warn" && entry.message === "session directory is missing; recreating its worktree",
+    ),
+  )
+})
+
+test("ensure restores a session whose current directory disappeared instead of leaving it", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/worktrees/gone" })],
+    worktreeState: {
+      directory: "/project",
+      projectID: "proj_1",
+      records: [
+        {
+          sessionID: "ses_1",
+          projectID: "proj_1",
+          directory: "/worktrees/session-ses_1",
+          createdAt: 1,
+          updatedAt: 2,
+          state: "active",
+        },
+      ],
+    },
+    paths: ["/worktrees/session-ses_1"],
+  })
+  const manager = createWorktreeManager(f.host, memoryLogger().logger)
+
+  await manager.ensure("ses_1")
+
+  assert.deepEqual(f.movedSessions, [
+    { sessionID: "ses_1", directory: "/worktrees/session-ses_1" },
+  ])
+  assert.equal(f.removedWorktrees.length, 0)
+})
+
+test("startup drops the record but keeps a worktree the user moved the session out of", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/worktrees/manual" })],
+    worktreeState: {
+      directory: "/project",
+      projectID: "proj_1",
+      records: [
+        {
+          sessionID: "ses_1",
+          projectID: "proj_1",
+          directory: "/worktrees/session-ses_1",
+          createdAt: 1,
+          updatedAt: 2,
+          state: "active",
+        },
+      ],
+    },
+    paths: ["/worktrees/session-ses_1", "/worktrees/manual"],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.start()
+  manager.stop()
+
+  assert.equal(f.removedWorktrees.length, 0)
+  assert.equal(f.getWorktreeState()?.records.length, 0)
+  assert.ok(
+    entries.some(
+      (entry) =>
+        entry.level === "warn" &&
+        entry.message === "recorded worktree no longer owns its session; dropping record and leaving the worktree",
+    ),
+  )
+})
+
+test("startup restores a session whose directory disappeared instead of removing its worktree", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/worktrees/gone" })],
+    worktreeState: {
+      directory: "/project",
+      projectID: "proj_1",
+      records: [
+        {
+          sessionID: "ses_1",
+          projectID: "proj_1",
+          directory: "/worktrees/session-ses_1",
+          createdAt: 1,
+          updatedAt: 2,
+          state: "active",
+        },
+      ],
+    },
+    paths: ["/worktrees/session-ses_1"],
+  })
+  const manager = createWorktreeManager(f.host, memoryLogger().logger)
+
+  await manager.start()
+  manager.stop()
+
+  assert.deepEqual(f.movedSessions, [
+    { sessionID: "ses_1", directory: "/worktrees/session-ses_1" },
+  ])
+  assert.equal(f.removedWorktrees.length, 0)
+  assert.equal(f.getWorktreeState()?.records[0]?.state, "active")
+})
+
+test("session.moved adopts a correctly named worktree whose record was lost", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/worktrees/session-ses_1" })],
+    paths: ["/worktrees/session-ses_1"],
+    worktrees: [{ directory: "/worktrees/session-ses_1", strategy: "git" }],
+  })
+  const manager = createWorktreeManager(f.host, memoryLogger().logger)
+
+  await manager.handle({
+    type: "session.moved",
+    data: { sessionID: "ses_1", location: { directory: "/worktrees/session-ses_1" } },
+  })
+
+  assert.equal(f.getWorktreeState()?.records[0]?.state, "active")
+  assert.equal(f.createdWorktrees.length, 0)
+})
+
+test("session.moved repairs a destination that no longer exists", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/worktrees/gone" })],
+    worktreeState: {
+      directory: "/project",
+      projectID: "proj_1",
+      records: [
+        {
+          sessionID: "ses_1",
+          projectID: "proj_1",
+          directory: "/worktrees/session-ses_1",
+          createdAt: 1,
+          updatedAt: 2,
+          state: "active",
+        },
+      ],
+    },
+    paths: ["/worktrees/session-ses_1"],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.handle({
+    type: "session.moved",
+    data: { sessionID: "ses_1", location: { directory: "/worktrees/gone" } },
+  })
+
+  assert.deepEqual(f.movedSessions, [
+    { sessionID: "ses_1", directory: "/worktrees/session-ses_1" },
+  ])
+  assert.ok(
+    entries.some(
+      (entry) =>
+        entry.level === "warn" &&
+        entry.message === "session moved to a missing directory; repairing",
+    ),
+  )
 })

@@ -180,6 +180,7 @@ export default Plugin.define({
         forceRemove: options.worktrees.forceRemove,
         deleteBranches: options.worktrees.deleteBranches,
         seedOnStart: options.worktrees.seedOnStart,
+        continueLastSession: options.worktrees.continueLastSession,
       },
     })
 

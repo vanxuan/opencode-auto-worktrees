@@ -9,7 +9,7 @@ An [OpenCode 2](https://opencode.ai/) plugin for session isolation with two comp
 
 In worktree mode the canonical guard still governs any session that remains in the shared checkout. Disable worktrees to use only the writer guard.
 
-This plugin never runs inside a session worktree: the canonical checkout owns writer coordination and worktree creation, and a worktree is already isolated.
+The server part of this plugin never runs inside a session worktree: the canonical checkout owns writer coordination and worktree creation, and a worktree is already isolated.
 
 ## How it works
 
@@ -133,6 +133,7 @@ If you prefer to register the plugin in the global config instead, the same cano
 | `worktrees.forceRemove` | boolean | `true` | Pass `force` when removing a worktree for a deleted session. This discards uncommitted changes; removal logs a warning with the dirty file count when Git reports any. Set `logLevel` to `"warn"` or lower to see it (the default `"error"` hides it). |
 | `worktrees.deleteBranches` | boolean | `false` | After removing a worktree, delete the branch recorded at creation when it is merged into `baseBranch` (or the canonical `HEAD`). Unmerged, renamed, or checked-out branches stay in place. |
 | `worktrees.seedOnStart` | boolean | `false` | At startup, eagerly move existing top-level canonical sessions into worktrees (otherwise they move on their next prompt). |
+| `worktrees.continueLastSession` | boolean | `true` | TUI companion: when `opencode -c` finds no session in the launch checkout, open the newest top-level session in the same project, including sessions isolated in worktrees. |
 | `logLevel` | `"silent"` \| `"error"` \| `"info"` \| `"debug"` | `"error"` | Plugin log verbosity. `debug` adds per-call guard and lifecycle decision traces. |
 | `logFile` | string | unset | Optional JSON-lines diagnostics file; the host does not capture plugin console output. |
 
@@ -149,6 +150,8 @@ What happens:
 - The plugin creates the worktree through the host API, optionally runs `git -C <worktree> switch -c <branch>`, then calls `session.move`. A prompt hook repeats this check and fails closed if the worktree cannot be created or the move fails, so a turn does not silently run in the canonical checkout.
 - When `worktrees.copyFiles` is non-empty, matching files are copied from the canonical checkout into the new worktree before `session.move`. Patterns are relative to the checkout, support `*`, `**`, `?`, and character classes, and include ignored or uncommitted files. Absolute paths, `..`, and `.git` paths are rejected; missing patterns and copy failures are logged and do not block the move.
 - The session-to-worktree mapping is persisted in `ctx.storage`. At startup the plugin reconciles it, retries pending moves and removals, and adopts existing worktrees whose state was lost when their name and session agree.
+- A resumed session whose working directory no longer exists is repaired into its recorded worktree (or a new one) instead of being left with a missing directory. This covers `opencode -c` and session switching after a worktree was removed outside the plugin.
+- If the user moves a session into another existing worktree, the plugin leaves it there. Startup drops the old record without deleting the old worktree or its uncommitted files. A session moved back to the canonical checkout, or one whose directory disappeared, is restored into its worktree on its next prompt.
 - On `session.deleted`, the worktree is removed. Before removal the plugin counts Git-visible dirty files (tracked changes and non-ignored untracked files) and warns before discarding them. The warning is `warn`-level, so set `logLevel` to `"warn"` or lower; the default `"error"` hides it. `forceRemove` defaults to `true`, so those changes are discarded. With `forceRemove: false`, a dirty worktree fails removal, the record stays in a retryable `removing` state, and startup tries again. Ignored files such as copied `.env` are not counted; the warning covers tracked and untracked work.
 - With `deleteBranches: true`, the branch recorded at creation is deleted after the worktree is removed, but only when it is merged into `baseBranch` (or the canonical `HEAD`). Unmerged, renamed, or checked-out branches are left in place.
 - A moved session is removed from canonical writer coordination. If it was the writer, the plugin clears the role and promotes another canonical session when `autoPromote` is enabled.
@@ -156,6 +159,16 @@ What happens:
 Worktrees share the Git object database but not the working tree, index, uncommitted changes, ignored files, `.env`, installed dependencies, or build output. Commit or stash work that the new session needs before it moves. Use `worktrees.copyFiles` for local config such as `opencode.jsonc` or `.env`, and OpenCode's project startup script for dependencies or generated files. Branches created by the plugin are not deleted by default, so commits remain reachable; enable `deleteBranches` or delete them manually when no longer needed.
 
 A worktree is outside the canonical checkout, so OpenCode's `external_directory` permission can apply to tools that run there. If the configured worktree parent prompts on every tool call, add an `external_directory` allow rule for that parent.
+
+## Continuing and switching sessions
+
+OpenCode's `opencode -c` / `--continue` lookup is scoped to sessions whose stored location exactly matches the directory the TUI started in. Once auto-worktrees moves a top-level session into its worktree, the canonical checkout no longer has a matching session, so the native lookup can leave the TUI with no session selected.
+
+The package therefore includes a small TUI companion (`src/tui.ts`, exported as `./tui`). When the TUI starts with `-c` and no session is found in the launch checkout, it opens the newest top-level session in the same project, including sessions in worktrees. The host's own lookup always wins when it found something; normal (non-`-c`) startup is untouched. Set `worktrees.continueLastSession` to `false` to disable this fallback.
+
+Switching sessions in the TUI needs no extra bookkeeping: the session route sets the location from the selected session. On the next prompt, the server plugin moves a canonical session back into its recorded worktree, repairs a missing directory, or leaves a session in a different worktree that the user chose. The writer role is per checkout and is unaffected by which session is open.
+
+The TUI companion is a package entrypoint, so a running server that already loaded an older copy discovers it only after the plugin package is reloaded by the host; config reload alone does not re-resolve local package entrypoints. Fresh installs and normal package upgrades pick it up automatically.
 
 ## Using the writer tool
 
@@ -204,7 +217,8 @@ Look for the `auto-worktrees` entry with `state.status: "active"`. Then:
 4. Call `writer` with `claim` in the reader, then retry the write; it should succeed.
 5. In the original writer, verify its role changed to reader.
 6. Create a new top-level session and confirm it runs in its own worktree: check the session location, or look for the `worktree created` line in the plugin log.
-7. Delete the session and confirm the worktree is removed. With `forceRemove: false`, a dirty worktree remains with a retryable removal record instead.
+7. Quit the TUI, run `opencode -c` from the canonical checkout, and confirm it opens that worktree session instead of an empty session.
+8. Delete the session and confirm the worktree is removed. With `forceRemove: false`, a dirty worktree remains with a retryable removal record instead.
 
 ### Plugin diagnostics
 
@@ -231,6 +245,8 @@ Debug adds one line per guarded tool call, so rotate or truncate `logFile`. The 
 - `src/adapter.ts` — thin adapter from the OpenCode context to the `Host` port, plus the structural host types.
 - `src/manager.ts` — writer state machine (restore, claim, release, promote, detach, guard).
 - `src/worktrees.ts` — per-session worktree lifecycle (create, branch, move, reconcile, remove).
+- `src/continue.ts` — host-free selection of the session `opencode -c` should resume.
+- `src/tui.ts` — TUI companion entrypoint (`./tui`) that finishes a worktree-aware `-c` lookup.
 - `src/guard.ts` — tool and shell classification policy.
 - `src/options.ts`, `src/store.ts`, `src/logger.ts` — validation, durable-record helpers, console/file logging.
 - `test/` — `node:test` unit tests; no running OpenCode server needed.

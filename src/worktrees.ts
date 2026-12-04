@@ -1,3 +1,4 @@
+import { resolve as resolvePath } from "node:path"
 import type {
   Host,
   Logger,
@@ -63,7 +64,20 @@ export function branchName(prefix: string, sessionID: string): string {
 }
 
 function isOutsideCanonical(host: Host, session: SessionSummary): boolean {
-  return Boolean(session.directory && session.directory !== host.directory)
+  return Boolean(session.directory && !samePath(session.directory, host.directory))
+}
+
+/** Compare checkout paths, tolerating Windows case and trailing separators. */
+function samePath(left: string, right: string): boolean {
+  const a = resolvePath(left)
+  const b = resolvePath(right)
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+/** Whether a worktree directory is named exactly for this session. */
+function matchesWorktreeName(directory: string, name: string): boolean {
+  const base = directory.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? ""
+  return process.platform === "win32" ? base.toLowerCase() === name.toLowerCase() : base === name
 }
 
 /**
@@ -160,6 +174,49 @@ export function createWorktreeManager(
   function activeRecord(record: WorktreeRecord): WorktreeRecord {
     const { error: _error, ...rest } = record
     return { ...rest, state: "active", updatedAt: Date.now() }
+  }
+
+  /**
+   * Re-establish ownership when a session is already in a worktree named for
+   * it but the persisted record was lost (plugin state reset, imported state,
+   * or a session moved by the host). Only the host's inventory and the
+   * session-specific name are trusted, so a manually created directory is
+   * never adopted or removed later.
+   */
+  async function adoptExistingWorktree(sessionID: string, directory: string): Promise<boolean> {
+    const expected = worktreeName(host.options.worktrees.namePrefix, sessionID)
+    if (!matchesWorktreeName(directory, expected)) return false
+
+    let inventory: readonly WorktreeSummary[]
+    try {
+      inventory = await host.listWorktrees()
+    } catch (error) {
+      logger.warn("failed to inspect worktrees while adopting a session", {
+        sessionID,
+        directory,
+        error: String(error),
+      })
+      return false
+    }
+    if (!inventory.some((entry) => samePath(entry.directory, directory))) return false
+
+    const now = Date.now()
+    records.set(sessionID, {
+      sessionID,
+      projectID: host.projectID,
+      directory,
+      createdAt: now,
+      updatedAt: now,
+      state: "active",
+    })
+    await persist()
+    await activated(sessionID)
+    logger.info("adopted existing worktree", {
+      sessionID,
+      directory,
+      reason: "resume",
+    })
+    return true
   }
 
   /**
@@ -344,7 +401,8 @@ export function createWorktreeManager(
         continue
       }
 
-      if (session.directory === record.directory) {
+      const sessionAtRecord = Boolean(session.directory && samePath(session.directory, record.directory))
+      if (sessionAtRecord) {
         if (record.state !== "active") {
           records.set(record.sessionID, activeRecord(record))
           await persist()
@@ -359,14 +417,16 @@ export function createWorktreeManager(
         continue
       }
 
-      // Pending moves and sessions that are back in the canonical checkout are
-      // restored. A session in a different worktree is treated as a manual
-      // move and the now-orphaned record is removed instead.
-      if (
-        record.state === "pending-move" ||
-        !session.directory ||
-        session.directory === host.directory
-      ) {
+      const sessionAtCanonical = !session.directory || samePath(session.directory, host.directory)
+      const sessionDirectoryExists = session.directory
+        ? await host.pathExists(session.directory)
+        : true
+
+      // Pending moves, sessions back in the canonical checkout, and sessions
+      // whose current directory disappeared are restored. A session in another
+      // existing worktree is left where the user put it: drop the orphaned
+      // record without deleting that worktree or its uncommitted files.
+      if (record.state === "pending-move" || sessionAtCanonical || !sessionDirectoryExists) {
         try {
           await host.moveSession({
             sessionID: record.sessionID,
@@ -397,13 +457,14 @@ export function createWorktreeManager(
         continue
       }
 
-      logger.info("recorded worktree no longer owns its session; removing", {
+      records.delete(record.sessionID)
+      await persist()
+      logger.warn("recorded worktree no longer owns its session; dropping record and leaving the worktree", {
         sessionID: record.sessionID,
         directory: record.directory,
         sessionDirectory: session.directory ?? null,
       })
-      await removeRecord(record, "session-moved")
-      removed += 1
+      dropped += 1
     }
 
     return { moved, removed, dropped }
@@ -565,16 +626,30 @@ export function createWorktreeManager(
     }
 
     let record = records.get(sessionID)
+    const sessionOutside = isOutsideCanonical(host, session)
 
     // A session that is already outside the canonical checkout and has no
-    // record was moved manually. Do not nest another worktree around it.
-    if (!record && isOutsideCanonical(host, session)) {
-      logger.debug("ensure skipped", {
-        sessionID,
-        reason: "outside-canonical",
-        directory: session.directory ?? null,
-      })
-      return
+    // record was moved manually or lost its record. Adopt it only when its
+    // directory matches the worktree name for this session; otherwise leave it
+    // alone. A session whose directory no longer exists is repaired instead of
+    // being left with a missing working directory.
+    if (!record && sessionOutside) {
+      const exists = session.directory ? await host.pathExists(session.directory) : true
+      if (session.directory && !exists) {
+        logger.warn("session directory is missing; recreating its worktree", {
+          sessionID,
+          directory: session.directory,
+        })
+      } else if (session.directory && (await adoptExistingWorktree(sessionID, session.directory))) {
+        return
+      } else {
+        logger.debug("ensure skipped", {
+          sessionID,
+          reason: "outside-canonical",
+          directory: session.directory ?? null,
+        })
+        return
+      }
     }
 
     if (record?.state === "removing") {
@@ -599,20 +674,29 @@ export function createWorktreeManager(
     }
 
     if (record && (await host.pathExists(record.directory))) {
+      const sessionAtRecord = Boolean(session.directory && samePath(session.directory, record.directory))
+
       // Steady state: no work to do, and no need to rewrite storage on every
       // prompt.
-      if (record.state === "active" && session.directory === record.directory) {
+      if (record.state === "active" && sessionAtRecord) {
         logger.debug("ensure steady", { sessionID, directory: record.directory })
         return
       }
 
-      // An active record whose session sits in another worktree was moved by
-      // the user. Leave it there; startup reconciliation will prune the orphan.
+      const sessionAtCanonical = !session.directory || samePath(session.directory, host.directory)
+      const sessionDirectoryExists = session.directory
+        ? await host.pathExists(session.directory)
+        : true
+
+      // An active record whose session sits in another existing worktree was
+      // moved by the user. Leave it there; startup reconciliation will drop the
+      // orphaned record without deleting that worktree.
       if (
         record.state === "active" &&
         session.directory &&
-        session.directory !== record.directory &&
-        session.directory !== host.directory
+        !sessionAtRecord &&
+        !sessionAtCanonical &&
+        sessionDirectoryExists
       ) {
         logger.warn("session is outside its recorded worktree; leaving it there", {
           sessionID,
@@ -629,7 +713,7 @@ export function createWorktreeManager(
       const activatedAt = movedAt.get(sessionID)
       if (
         record.state === "active" &&
-        session.directory === host.directory &&
+        sessionAtCanonical &&
         activatedAt !== undefined &&
         Date.now() - activatedAt < MOVE_SETTLE_MS
       ) {
@@ -642,7 +726,7 @@ export function createWorktreeManager(
       }
 
       const previousDirectory = session.directory ?? null
-      if (session.directory !== record.directory) {
+      if (!sessionAtRecord) {
         logger.debug("moving session into recorded worktree", {
           sessionID,
           directory: record.directory,
@@ -668,7 +752,7 @@ export function createWorktreeManager(
       const wasActive = record.state === "active"
       records.set(sessionID, activeRecord(record))
       await persist()
-      if (!wasActive || session.directory !== record.directory) {
+      if (!wasActive || !sessionAtRecord) {
         logger.debug("moved session into existing worktree", {
           sessionID,
           directory: record.directory,
@@ -1011,35 +1095,76 @@ export function createWorktreeManager(
       return
     }
 
+    let repair: string | undefined
     await serialize(async () => {
       if (event.data.projectID && event.data.projectID !== host.projectID) return
+      const sessionID = event.data.sessionID
       const directory = event.data.location?.directory
       // The host emits the same move more than once; handle it only once.
-      if (lastMove.has(event.data.sessionID) && lastMove.get(event.data.sessionID) === directory) {
+      if (lastMove.has(sessionID) && lastMove.get(sessionID) === directory) {
         return
       }
-      lastMove.set(event.data.sessionID, directory)
-      const record = records.get(event.data.sessionID)
+      lastMove.set(sessionID, directory)
+      let record = records.get(sessionID)
+
+      // A move to a directory that no longer exists leaves the session without
+      // a working directory and may prevent the plugin from loading at that
+      // location. Repair after releasing the event lock.
+      if (directory && !samePath(directory, host.directory) && !(await host.pathExists(directory))) {
+        logger.warn("session moved to a missing directory; repairing", {
+          sessionID,
+          directory,
+        })
+        repair = sessionID
+        return
+      }
+
+      // A move into a correctly named worktree whose record was lost (plugin
+      // state reset, import, or a host-driven resume) is adopted rather than
+      // treated as a manual location. Unknown directories stay untouched.
+      if (!record && directory && !samePath(directory, host.directory)) {
+        const adopted = await adoptExistingWorktree(sessionID, directory)
+        logger.debug("worktree session.moved", {
+          sessionID,
+          directory,
+          recordedDirectory: null,
+          state: null,
+          action: adopted ? "adopt" : "ignore",
+        })
+        return
+      }
+
       const action =
-        !record || record.state === "removing" || directory !== record.directory
+        !record || record.state === "removing" || !directory || !samePath(directory, record.directory)
           ? "ignore"
           : record.state === "active"
             ? "confirm"
             : "activate"
       logger.debug("worktree session.moved", {
-        sessionID: event.data.sessionID,
+        sessionID,
         directory: directory ?? null,
         recordedDirectory: record?.directory ?? null,
         state: record?.state ?? null,
         action,
       })
       if (!record || record.state === "removing") return
-      if (directory !== record.directory) return
+      if (!directory || !samePath(directory, record.directory)) return
       if (record.state === "active") return
       records.set(record.sessionID, activeRecord(record))
       await persist()
       await activated(record.sessionID)
     })
+
+    if (repair) {
+      try {
+        await ensure(repair)
+      } catch (error) {
+        logger.warn("failed to repair a missing session directory", {
+          sessionID: repair,
+          error: String(error),
+        })
+      }
+    }
   }
 
   async function start(): Promise<void> {

@@ -19,6 +19,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
     forceRemove: true,
     deleteBranches: false,
     seedOnStart: false,
+    continueLastSession: true,
   }),
   logLevel: "error",
 })
@@ -74,6 +75,10 @@ function worktreeOptions(raw: unknown): WorktreeOptions {
     forceRemove: boolean(input.forceRemove, DEFAULT_OPTIONS.worktrees.forceRemove),
     deleteBranches: boolean(input.deleteBranches, DEFAULT_OPTIONS.worktrees.deleteBranches),
     seedOnStart: boolean(input.seedOnStart, DEFAULT_OPTIONS.worktrees.seedOnStart),
+    continueLastSession: boolean(
+      input.continueLastSession,
+      DEFAULT_OPTIONS.worktrees.continueLastSession,
+    ),
     ...(baseBranch ? { baseBranch } : {}),
   }
 }

@@ -27,6 +27,12 @@ export interface WorktreeOptions {
   readonly deleteBranches: boolean
   /** At startup, move existing top-level sessions out of the canonical checkout. */
   readonly seedOnStart: boolean
+  /**
+   * TUI companion: when `opencode -c` finds no session in the canonical
+   * checkout, open the newest top-level session in the same project, including
+   * sessions isolated in worktrees. Defaults to `true`.
+   */
+  readonly continueLastSession: boolean
 }
 
 /** Options accepted under this plugin's entry in `opencode.jsonc`. */

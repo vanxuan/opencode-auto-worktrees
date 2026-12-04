@@ -11,6 +11,7 @@ test("parseOptions returns defaults for absent or malformed input", () => {
 
 test("worktrees are enabled by default", () => {
   assert.equal(DEFAULT_OPTIONS.worktrees.enabled, true)
+  assert.equal(DEFAULT_OPTIONS.worktrees.continueLastSession, true)
   assert.equal(parseOptions({}).worktrees.enabled, true)
   assert.equal(parseOptions({ worktrees: { enabled: false } }).worktrees.enabled, false)
 })
@@ -67,6 +68,7 @@ test("parseOptions keeps valid values", () => {
       forceRemove: true,
       deleteBranches: false,
       seedOnStart: false,
+      continueLastSession: true,
     },
   })
 })
@@ -110,6 +112,7 @@ test("parseOptions validates nested worktree settings field by field", () => {
       forceRemove: false,
       deleteBranches: true,
       seedOnStart: true,
+      continueLastSession: false,
     },
   })
   assert.deepEqual(parsed.worktrees, {
@@ -122,6 +125,7 @@ test("parseOptions validates nested worktree settings field by field", () => {
     forceRemove: false,
     deleteBranches: true,
     seedOnStart: true,
+    continueLastSession: false,
   })
 
   const invalid = parseOptions({
