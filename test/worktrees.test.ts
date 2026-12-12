@@ -506,6 +506,39 @@ test("startup restores an active worktree when its session is back in canonical"
   assert.equal(f.getWorktreeState()?.records[0]?.state, "active")
 })
 
+test("startup explains a missing recorded worktree and how it is recovered", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/project" })],
+    paths: ["/project"],
+    worktreeState: {
+      directory: "/project",
+      projectID: "proj_1",
+      records: [
+        {
+          sessionID: "ses_1",
+          projectID: "proj_1",
+          directory: "/worktrees/session-ses_1",
+          createdAt: 1,
+          updatedAt: 2,
+          state: "active",
+        },
+      ],
+    },
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.start()
+  manager.stop()
+
+  const warning = entries.find(
+    (entry) => entry.message === "recorded worktree directory is missing; dropped record",
+  )
+  assert.equal(warning?.level, "warn")
+  assert.equal(warning?.details?.sessionDirectory, "/project")
+  assert.equal(warning?.details?.recovery, "recreated on the next prompt")
+})
+
 test("startup adopts an existing worktree whose state was lost", async () => {
   const f = makeHost({
     sessions: [session("ses_1", { directory: "/worktrees/session-ses_1" })],

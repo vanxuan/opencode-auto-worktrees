@@ -396,6 +396,8 @@ export function createWorktreeManager(
         logger.warn("recorded worktree directory is missing; dropped record", {
           sessionID: record.sessionID,
           directory: record.directory,
+          sessionDirectory: session.directory ?? null,
+          recovery: "recreated on the next prompt",
         })
         dropped += 1
         continue
