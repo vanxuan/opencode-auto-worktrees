@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises"
 import { Plugin } from "@opencode/plugin"
 import {
   createHost,
@@ -122,6 +123,17 @@ function writerTool(manager: Manager, logger: Logger): ToolInfo {
   }
 }
 
+/** Best-effort package version, so a log line identifies the loaded build. */
+async function pluginVersion(): Promise<string | undefined> {
+  try {
+    const raw = await readFile(new URL("../package.json", import.meta.url), "utf8")
+    const parsed = JSON.parse(raw) as { version?: unknown }
+    return typeof parsed.version === "string" ? parsed.version : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export default Plugin.define({
   id: "auto-worktrees",
 
@@ -154,8 +166,10 @@ export default Plugin.define({
       context,
     )
     const startedAt = Date.now()
+    const version = await pluginVersion()
 
     logger.debug("resolved", {
+      ...(version ? { version } : {}),
       directory: ctx.location.directory,
       canonical: ctx.location.project.canonical,
       projectID: ctx.location.project.id,
@@ -287,6 +301,7 @@ export default Plugin.define({
     }
 
     logger.info("enabled", {
+      ...(version ? { version } : {}),
       projectID: ctx.location.project.id,
       directory: ctx.location.directory,
       mode: options.mode,
@@ -302,6 +317,7 @@ export default Plugin.define({
       manager?.stop()
       await disposeAll()
       logger.debug("stopped", {
+        ...(version ? { version } : {}),
         uptimeMs: Date.now() - startedAt,
         worktrees: worktrees !== undefined,
       })
