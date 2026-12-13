@@ -11,10 +11,11 @@
 
 ## 0.2.3 - 2026-12-13
 
-- Drain the log file before cleanup finishes. File appends are queued and not
-  awaited, so the final `stopped` line could be lost when the process exited
-  immediately after cleanup, and a test that removed its temp log directory
-  raced the pending write. `Logger` gains an optional `flush()`, `fileLogger`
+- Drain the log file before cleanup finishes. Appends are queued and never
+  awaited, so cleanup could return while a write was still in flight: the final
+  `stopped` line could be lost on immediate exit, and removing the log
+  directory raced the pending append (`ENOTEMPTY`, failing the debug-logging
+  test 5/5 on Node 20). `Logger` gains an optional `flush()`, `fileLogger`
   serializes appends in call order, and cleanup awaits the drain.
 - `npm test` works on Node 20 and on Windows shells. The previous
   `node --test test/*.test.ts` relied on the caller expanding the glob, which
