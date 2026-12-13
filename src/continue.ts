@@ -37,8 +37,14 @@ export interface ContinueInput {
 }
 
 function pathKey(value: string): string {
-  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "") || "/"
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized
+  // Windows treats both separators as path syntax and folds case. POSIX does
+  // neither: `\` is an ordinary filename character there, so a Windows-looking
+  // string is a genuinely different path and must not be folded into the POSIX
+  // one. Folding it made two distinct checkouts compare equal.
+  const windows = process.platform === "win32"
+  const unified = windows ? value.replace(/\\/g, "/") : value
+  const normalized = unified.replace(/\/+$/, "") || "/"
+  return windows ? normalized.toLowerCase() : normalized
 }
 
 /** Compare two absolute checkout paths, tolerating Windows case and separators. */

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.4 - 2026-12-13
+
+- Compare session and worktree paths according to the host platform. Path keys
+  normalized `\` to `/` everywhere and folded case on Windows only, so on Linux
+  and macOS a Windows-looking path could compare equal to a POSIX path that only
+  shared its tail. POSIX hosts now treat `\` as the ordinary filename character
+  it is. CI has been red since the test for this landed; the suite now matches
+  the documented Windows-only behavior.
+
 ## 0.2.3 - 2026-12-13
 
 - Drain the log file before cleanup finishes. File appends are queued and not
