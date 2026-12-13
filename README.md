@@ -26,7 +26,14 @@ Child sessions inherit the role through their parent chain, so subagents of the 
 
 ## Install
 
-Add the plugin to `opencode.jsonc`:
+The package is not published on npm yet, so clone it and register the checkout.
+An OpenCode 2 plugin is a *directory*, not a bare `.ts` file:
+
+```sh
+git clone https://github.com/vanxuan/opencode-auto-worktrees.git
+```
+
+Then add the plugin to `opencode.jsonc`:
 
 ```jsonc
 {
@@ -34,6 +41,16 @@ Add the plugin to `opencode.jsonc`:
   "worktree": {
     "directory": "../worktrees"
   },
+  "plugins": ["../opencode-auto-worktrees"]
+}
+```
+
+Use an absolute path for the plugin entry if the clone does not sit beside the
+project. If you publish or `npm link` the package yourself, the bare package name
+works too:
+
+```jsonc
+{
   "plugins": ["opencode-auto-worktrees"]
 }
 ```
@@ -69,15 +86,8 @@ With options:
 
 The top-level `worktree.directory` is OpenCode's parent directory for local worktrees; relative paths resolve against the canonical checkout. If it is omitted, OpenCode uses its default worktree location. Config changes hot-reload; use `/reload` to force a full reload.
 
-For a local checkout, point `plugins` at the directory (it must be a directory, not a bare `.ts` file):
-
-```jsonc
-{
-  "plugins": [
-    { "package": "/absolute/path/to/opencode-auto-worktrees", "options": { "logLevel": "info" } }
-  ]
-}
-```
+Options can be attached to the same entry; see [Options](#options) for the
+full list.
 
 ## Project registration and per-member settings
 
@@ -233,7 +243,7 @@ Set `logLevel: "debug"` with a `logFile` to collect decision traces for tuning:
 - `worktree adoption` — only when a worktree was adopted or a non-routine skip occurred. Routine `known`, `canonical`, and `prefix-mismatch` skips are reflected in the startup summary instead.
 - `worktree reconciliation complete` — the single startup summary: `records`, `active`, `pending`, `removing`, `moved`, `removed`, `dropped`, `discovered`, `adopted`, and `durationMs`.
 - `worktree removed` — `dirtyFiles`, `createdBranch`, and `deletedBranch` (`null` when cleanup was not attempted). `removing a dirty worktree; uncommitted changes will be discarded` or `worktree has uncommitted changes; removal may fail` warns before a dirty removal; `deleted worktree branch` / `worktree branch left in place` report cleanup.
-- `stopped` — `uptimeMs`, the package `version`, and whether worktrees were active.
+- `stopped` — `uptimeMs`, the package `version`, and whether worktrees were active. Cleanup drains the file sink before returning, so this line is not lost when the process exits right after.
 
 Every line also carries `projectID`, `checkout`, and `pid`, so several checkouts and plugin processes can share one `logFile` and still be attributed. `writer session.moved` and `worktree session.moved` handle each distinct move once even though the host emits the event more than once, and events carrying another `projectID` are ignored. `skipped: isolated checkout` and `no canonical session available to claim writer` are debug lines: both describe the normal steady state when every session is already isolated.
 

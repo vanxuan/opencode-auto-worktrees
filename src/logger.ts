@@ -38,12 +38,17 @@ export function consoleLogger(level: LogLevel): Logger {
  */
 export function fileLogger(level: LogLevel, path: string): Logger {
   const threshold = RANK[level]
+  // Appends are queued in call order and never awaited by the caller, so a
+  // slow disk cannot stall a hook. `flush` drains the queue for cleanup.
+  let pending: Promise<void> = Promise.resolve()
   const emit = (minimum: LogLevel, method: Level, message: string, details?: Record<string, unknown>): void => {
     if (threshold < RANK[minimum]) return
     const line = `${JSON.stringify({ ts: new Date().toISOString(), level: method, message, ...details })}\n`
-    void appendFile(path, line, "utf8").catch(() => {
-      // Logging must never break the plugin lifecycle.
-    })
+    pending = pending.then(() =>
+      appendFile(path, line, "utf8").catch(() => {
+        // Logging must never break the plugin lifecycle.
+      }),
+    )
   }
 
   return {
@@ -53,6 +58,7 @@ export function fileLogger(level: LogLevel, path: string): Logger {
     // behavior that an error-only log should still show.
     warn: (message, details) => emit("error", "warn", message, details),
     error: (message, details) => emit("error", "error", message, details),
+    flush: () => pending,
   }
 }
 
@@ -66,6 +72,9 @@ export function compositeLogger(...loggers: readonly Logger[]): Logger {
     info: call("info"),
     warn: call("warn"),
     error: call("error"),
+    flush: async () => {
+      await Promise.all(loggers.map((logger) => logger.flush?.() ?? Promise.resolve()))
+    },
   }
 }
 
@@ -82,6 +91,7 @@ export function withContext(logger: Logger, context: Record<string, unknown>): L
     info: call("info"),
     warn: call("warn"),
     error: call("error"),
+    ...(logger.flush ? { flush: () => logger.flush!() } : {}),
   }
 }
 

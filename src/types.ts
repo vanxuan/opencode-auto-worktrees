@@ -166,6 +166,12 @@ export interface Logger {
   info(message: string, details?: Record<string, unknown>): void
   warn(message: string, details?: Record<string, unknown>): void
   error(message: string, details?: Record<string, unknown>): void
+  /**
+   * Resolve once every queued line is on disk. File sinks write asynchronously
+   * so a log call never blocks the lifecycle; cleanup awaits this so the final
+   * `stopped` line is not lost when the process exits immediately after.
+   */
+  flush?(): Promise<void>
 }
 
 /** Result of copying local files into a newly created worktree. */

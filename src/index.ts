@@ -321,6 +321,9 @@ export default Plugin.define({
         uptimeMs: Date.now() - startedAt,
         worktrees: worktrees !== undefined,
       })
+      // Drain the file sink so `stopped` is not lost when the process exits
+      // right after cleanup.
+      await logger.flush?.()
     }
   },
 })

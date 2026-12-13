@@ -1,6 +1,6 @@
 {
   "name": "opencode-auto-worktrees",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "OpenCode 2 plugin that coordinates one writer per shared checkout and isolates top-level sessions in per-session Git worktrees.",
   "type": "module",
   "license": "MIT",
@@ -23,7 +23,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/*.test.ts",
+    "test": "node test/run.mjs",
     "check": "npm run typecheck && npm test"
   },
   "keywords": [
