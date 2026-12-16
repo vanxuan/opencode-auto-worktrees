@@ -546,6 +546,7 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
       }
       return
     }
+    if (event.type === "worktree.updated") return
     logger.debug("writer session.deleted", { sessionID: event.data.sessionID })
     await handleDeleted(event.data.sessionID)
   }

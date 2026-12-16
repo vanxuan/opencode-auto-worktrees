@@ -151,7 +151,19 @@ export interface RelevantSessionMoved {
   }
 }
 
-export type RelevantEvent = RelevantSessionCreated | RelevantSessionDeleted | RelevantSessionMoved
+/** The host's saved worktree inventory changed (create, remove, refresh). */
+export interface RelevantWorktreeUpdated {
+  readonly type: "worktree.updated"
+  readonly data: {
+    readonly projectID?: string
+  }
+}
+
+export type RelevantEvent =
+  | RelevantSessionCreated
+  | RelevantSessionDeleted
+  | RelevantSessionMoved
+  | RelevantWorktreeUpdated
 
 export interface WriterStatus {
   readonly directory: string
@@ -210,6 +222,12 @@ export interface Host {
    */
   getSessionAnywhere(sessionID: string): Promise<SessionSummary | undefined>
   listWorktrees(): Promise<readonly WorktreeSummary[]>
+  /**
+   * Ask the host to reconcile its saved worktree inventory with disk and the
+   * project's strategies, pruning entries whose directories disappeared and
+   * rediscovering existing worktrees. Call only after setup is complete.
+   */
+  refreshWorktrees(): Promise<void>
   /**
    * Whether this checkout is a Git work tree that `ctx.worktree.create` can use
    * as its source. Non-VCS directories have no worktree source row in the host,

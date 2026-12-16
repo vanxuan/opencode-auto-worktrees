@@ -46,6 +46,7 @@ export interface MakeHostInput {
   readWorktreeError?: Error
   writeWorktreeError?: Error
   listWorktreesError?: Error
+  refreshWorktreesError?: Error
   createWorktreeError?: Error
   branchError?: Error
   /** Fail only this branch name, so the fallback branch can succeed. */
@@ -86,9 +87,11 @@ export function makeHost(input: MakeHostInput = {}) {
 
   let capturedSignal: AbortSignal | undefined
   let subscribes = 0
+  let refreshWorktreesCalls = 0
 
+  const rootDirectory = input.directory ?? "/project"
   const host: Host = {
-    directory: input.directory ?? "/project",
+    directory: rootDirectory,
     projectID: input.projectID ?? "proj_1",
     options: {
       ...DEFAULT_OPTIONS,
@@ -142,6 +145,13 @@ export function makeHost(input: MakeHostInput = {}) {
     async listWorktrees() {
       if (input.listWorktreesError) throw input.listWorktreesError
       return [...worktrees.values()]
+    },
+    async refreshWorktrees() {
+      refreshWorktreesCalls += 1
+      if (input.refreshWorktreesError) throw input.refreshWorktreesError
+      for (const directory of [...worktrees.keys()]) {
+        if (directory !== rootDirectory && !paths.has(directory)) worktrees.delete(directory)
+      }
     },
     async supportsWorktrees() {
       return input.supportsWorktrees ?? true
@@ -219,6 +229,12 @@ export function makeHost(input: MakeHostInput = {}) {
     sequence,
     getRecord: () => record,
     getWorktreeState: () => worktreeState,
+    get refreshWorktreesCalls() {
+      return refreshWorktreesCalls
+    },
+    deletePath: (directory: string) => {
+      paths.delete(directory)
+    },
     getSignal: () => capturedSignal,
     getSubscribes: () => subscribes,
   }

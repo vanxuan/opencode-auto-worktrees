@@ -8,11 +8,17 @@ import {
   type ToolInfo,
   type ToolRegistration,
 } from "./adapter.js"
-import { compositeLogger, consoleLogger, fileLogger, withContext } from "./logger.js"
+import {
+  compositeLogger,
+  consoleLogger,
+  createBufferedLogger,
+  fileLogger,
+  withContext,
+} from "./logger.js"
 import { createManager, WRITER_TOOL, type Manager } from "./manager.js"
 import { parseOptions } from "./options.js"
 import { resolveProjectOptions } from "./settings.js"
-import type { Logger, WriterStatus } from "./types.js"
+import type { Logger, Options, WriterStatus } from "./types.js"
 import { createWorktreeManager } from "./worktrees.js"
 
 export {
@@ -146,25 +152,34 @@ export default Plugin.define({
       checkout: ctx.location.directory,
       pid: process.pid,
     }
-    const bootstrapOptions = parseOptions(ctx.options)
-    const bootstrapSink = bootstrapOptions.logFile
-      ? compositeLogger(
-          consoleLogger(bootstrapOptions.logLevel),
-          fileLogger(bootstrapOptions.logLevel, bootstrapOptions.logFile),
-        )
-      : consoleLogger(bootstrapOptions.logLevel)
-    const bootstrapLogger = withContext(bootstrapSink, context)
-    const options = await resolveProjectOptions(
-      ctx.options,
-      ctx.location.project.canonical,
-      bootstrapLogger,
-    )
+    const buffered = createBufferedLogger()
+    let options: Options
+    try {
+      options = await resolveProjectOptions(
+        ctx.options,
+        ctx.location.project.canonical,
+        buffered.logger,
+      )
+    } catch (error) {
+      const bootstrapOptions = parseOptions(ctx.options)
+      const bootstrapSink = bootstrapOptions.logFile
+        ? compositeLogger(
+            consoleLogger(bootstrapOptions.logLevel),
+            fileLogger(bootstrapOptions.logLevel, bootstrapOptions.logFile),
+          )
+        : consoleLogger(bootstrapOptions.logLevel)
+      const bootstrapLogger = withContext(bootstrapSink, context)
+      buffered.replay(bootstrapLogger)
+      bootstrapLogger.error("failed to resolve project settings", { error: String(error) })
+      throw error
+    }
     const logger = withContext(
       options.logFile
         ? compositeLogger(consoleLogger(options.logLevel), fileLogger(options.logLevel, options.logFile))
         : consoleLogger(options.logLevel),
       context,
     )
+    buffered.replay(logger)
     const startedAt = Date.now()
     const version = await pluginVersion()
 

@@ -18,6 +18,82 @@ const deleted = (sessionID: string): RelevantEvent => ({
   data: { sessionID },
 })
 
+test("first ensure refreshes stale host worktree inventory once", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1")],
+    worktrees: [{ directory: "/old/missing" }, { directory: "/project" }],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.ensure("ses_1")
+
+  assert.equal(f.refreshWorktreesCalls, 1)
+  assert.deepEqual(await f.host.listWorktrees(), [{ directory: "/project" }])
+  const refreshed = entries.find((entry) => entry.message === "worktree inventory refreshed")
+  assert.equal(refreshed?.details?.pruned, 1)
+  assert.equal(refreshed?.details?.discovered, 0)
+
+  await manager.ensure("ses_1")
+  assert.equal(f.refreshWorktreesCalls, 1)
+})
+
+test("a failed inventory refresh does not block ensure", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1")],
+    refreshWorktreesError: new Error("refresh unavailable"),
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.ensure("ses_1")
+
+  assert.equal(f.refreshWorktreesCalls, 1)
+  assert.equal(f.sessions.get("ses_1")?.directory, "/worktrees/session-ses_1")
+  assert.ok(
+    entries.some(
+      (entry) =>
+        entry.level === "warn" &&
+        entry.message === "failed to refresh worktree inventory",
+    ),
+  )
+})
+
+test("worktree.updated drops a record when its directory disappeared externally", async () => {
+  const record = {
+    sessionID: "ses_1",
+    projectID: "proj_1",
+    directory: "/worktrees/session-ses_1",
+    createdAt: 1,
+    updatedAt: 1,
+    state: "active" as const,
+  }
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/worktrees/session-ses_1" })],
+    worktreeState: { directory: "/project", projectID: "proj_1", records: [record] },
+    paths: ["/worktrees/session-ses_1"],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+  await manager.ensure("ses_1")
+
+  f.deletePath("/worktrees/session-ses_1")
+  await manager.handle({ type: "worktree.updated", data: { projectID: "other_proj" } })
+  assert.deepEqual(f.getWorktreeState()?.records, [record])
+
+  await manager.handle({ type: "worktree.updated", data: { projectID: "proj_1" } })
+
+  assert.deepEqual(f.getWorktreeState()?.records, [])
+  assert.ok(
+    entries.some(
+      (entry) =>
+        entry.level === "warn" &&
+        entry.message === "recorded worktree directory is missing; dropped record" &&
+        entry.details?.sessionID === "ses_1",
+    ),
+  )
+})
+
 test("worktree and branch names are stable and path-safe", () => {
   assert.equal(worktreeName("session-", "ses_1"), "session-ses_1")
   assert.equal(worktreeName("../", "ses_1"), "-ses_1")

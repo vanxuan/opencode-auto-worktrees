@@ -43,6 +43,17 @@ test("isReadOnlyShellCommand accepts common inspection commands", () => {
     "git config --get user.name",
     "git stash list",
     "git worktree list",
+    // Read-only git global options seen in ordinary inspection commands.
+    "git -C /repo status --short",
+    'git -C "/repo with space" branch -a | head -40',
+    "git -C /repo log --all --oneline --max-count=30 | head -30",
+    "git --no-pager -C /repo diff --stat",
+    "git cherry -v release/dryrun tasks/example",
+    // Descriptor duplication does not write files and is common in pipelines.
+    "git diff --name-only origin/main...HEAD 2>&1 | head -80",
+    "ls /repo/.git/refs/heads/ 2>&1 | head -20",
+    "git log -1 --oneline release/dryrun 2>&1 || true",
+    "ls > /dev/null 2>&1",
   ]
 
   for (const command of allowed) {
@@ -62,6 +73,10 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "git config --unset user.name",
     "git stash",
     "git -c core.pager=cat status",
+    "git -C /repo -c core.pager=cat status",
+    "git -C /repo commit -m test",
+    "git -C /repo branch -D feature",
+    "git cherry-pick abc123",
     "git fsck --lost-found",
     "find . -delete",
     "find . -exec rm {} ;",
@@ -74,7 +89,9 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "date -s 2020-01-01",
     "cat file > out",
     "cat file >> out",
-    "ls > /dev/null 2>&1",
+    "ls 2>&1 > out",
+    "ls >& out",
+    "ls > /dev/null 2>errors.log",
     "echo `whoami`",
     "echo $(whoami)",
     "diff <(ls) <(ls)",

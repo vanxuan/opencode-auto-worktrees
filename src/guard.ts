@@ -53,6 +53,7 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "printenv",
   "echo",
   "printf",
+  "true",
   "date",
   "uname",
   "whoami",
@@ -89,6 +90,7 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "git status",
   "git diff",
   "git log",
+  "git cherry",
   "git show",
   "git rev-parse",
   "git ls-files",
@@ -205,15 +207,19 @@ export function isReadOnlyShellCommand(command: string, extra: readonly string[]
 
   for (const raw of segments) {
     if (raw.startsWith("!")) return false
-    if (raw.includes("&")) return false
-    if (hasUnsafeRedirection(raw)) return false
+    // File-descriptor duplication such as `2>&1` is not background execution
+    // and cannot write a file; strip it before checking for shell `&` operators.
+    const withoutFdDup = raw.replace(/\d*>&\d+(?![A-Za-z0-9_])/g, "")
+    if (withoutFdDup.includes("&")) return false
+    if (hasUnsafeRedirection(withoutFdDup)) return false
 
     const segment = stripEnvAssignments(raw)
     if (!segment) continue
 
-    const prefix = matchPrefix(segment, prefixes)
+    const normalized = normalizeGitInvocation(segment)
+    const prefix = matchPrefix(normalized, prefixes)
     if (!prefix) return false
-    if (!segmentIsSafe(segment, prefix)) return false
+    if (!segmentIsSafe(normalized, prefix)) return false
   }
 
   return true
@@ -224,6 +230,30 @@ function normalizePrefixes(values: readonly string[]): string[] {
     .map((value) => value.trim().replace(/\s+/g, " "))
     .filter(Boolean)
     .sort((a, b) => b.length - a.length)
+}
+
+/**
+ * Strip read-only leading `git` options so `git -C <path> log` matches the
+ * allowlist like `git log`. Mutating global options (`-c`, `--exec-path`) are
+ * deliberately left in place and therefore fail the prefix match.
+ */
+function normalizeGitInvocation(segment: string): string {
+  const trimmed = segment.trim()
+  if (!/^git(?:\s|$)/.test(trimmed)) return segment
+  let rest = trimmed.slice(3).trimStart()
+  let changed = false
+  for (;;) {
+    if (/^--no-pager(?:\s|$)/.test(rest)) {
+      rest = rest.slice("--no-pager".length).trimStart()
+      changed = true
+      continue
+    }
+    const match = /^-C(?:\s+(?:"[^"]*"|'[^']*'|\S+)|\S+)\s*/.exec(rest)
+    if (!match) break
+    rest = rest.slice(match[0].length)
+    changed = true
+  }
+  return changed ? `git ${rest}`.trimEnd() : segment
 }
 
 function matchPrefix(segment: string, prefixes: readonly string[]): string | undefined {

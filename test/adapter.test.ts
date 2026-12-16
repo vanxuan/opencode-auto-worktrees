@@ -471,6 +471,28 @@ test("subscribeEvents forwards the selected types and signal", async () => {
 
   const stream = host.subscribeEvents(controller.signal)
   assert.deepEqual(await stream[Symbol.asyncIterator]().next(), { done: true, value: undefined })
-  assert.deepEqual(received?.types, ["session.created", "session.deleted", "session.moved"])
+  assert.deepEqual(received?.types, [
+    "session.created",
+    "session.deleted",
+    "session.moved",
+    "worktree.updated",
+  ])
   assert.equal(received?.signal, controller.signal)
+})
+
+test("refreshWorktrees asks the host to reconcile inventory for this project", async () => {
+  const calls: unknown[] = []
+  const ctx = context({
+    worktree: {
+      async refresh(input: { projectID: string }) {
+        calls.push(input)
+        return undefined
+      },
+    },
+  })
+  const host = createHost(ctx, DEFAULT_OPTIONS)
+
+  await host.refreshWorktrees()
+
+  assert.deepEqual(calls, [{ projectID: "proj_1" }])
 })

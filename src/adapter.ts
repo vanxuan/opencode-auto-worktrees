@@ -296,6 +296,10 @@ export function createHost(ctx: PluginContext, options: Options): Host {
       return result
     },
 
+    async refreshWorktrees() {
+      await ctx.worktree.refresh({ projectID })
+    },
+
     async supportsWorktrees() {
       // Mirrors the host's project resolution: only a checkout with a `.git`
       // marker (directory or linked-worktree file) gets a worktree source row.
@@ -398,7 +402,7 @@ export function createHost(ctx: PluginContext, options: Options): Host {
 
     subscribeEvents(signal) {
       return ctx.event.subscribe({
-        types: ["session.created", "session.deleted", "session.moved"],
+        types: ["session.created", "session.deleted", "session.moved", "worktree.updated"],
         signal,
       }) as AsyncIterable<RelevantEvent>
     },

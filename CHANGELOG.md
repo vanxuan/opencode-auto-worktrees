@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.5 - 2026-12-16
+
+- Read-only shell checks no longer reject common inspection commands because of
+  leading Git global options or descriptor duplication. `git -C <path>` and
+  `git --no-pager` are normalized before allowlist matching, `git cherry` and
+  the `true` no-op are allowed, and `2>&1`-style descriptor duplication is
+  accepted while file redirection (`>`, `>>`, `> file`, `&>`) still is not.
+  In the Magento log window, 7 of 8 blocked shell calls were read-only git,
+  ls, and diff inspections rejected only for `git -C`, `2>&1`, `git cherry`,
+  or `|| true`; mutating global options such as `git -c` and real redirections
+  remain blocked.
+- Refresh the host's saved worktree inventory once after setup, on the first
+  prompt-triggered `ensure`. Stale inventory rows for directories that no
+  longer exist are pruned (old `/var/www/html/.worktrees/swa-*` rows were
+  reported on every startup and by host worktree tools during cleanup), and
+  existing worktrees are rediscovered. Subscribe to `worktree.updated` so a
+  worktree removed outside the plugin (such as a native `worktree_remove`) has
+  its record dropped immediately instead of waiting for the next reload.
+- Buffer project settings diagnostics until the effective logger exists, so
+  `project settings loaded` and settings-read errors reach the `logFile` that
+  `.opencode/auto-worktrees.json` itself configures. Previously the bootstrap
+  logger used inline options only and dropped those debug lines, so they were
+  missing from the debug log.
+
 ## 0.2.4 - 2026-12-13
 
 - Compare session and worktree paths according to the host platform. Path keys
@@ -61,8 +85,8 @@
 ## 0.1.1 - 2026-12-01
 
 - Attribute lines in a shared `logFile` to the writing instance and reduce
-  writer and lifecycle log noise. Every line now carries `pid`, `workspace`,
-  `projectID`, and `setupId`.
+  writer and lifecycle log noise. Every line now carries `pid`, `checkout`,
+  and `projectID`.
 
 ## 0.1.0 - 2026-12-01
 

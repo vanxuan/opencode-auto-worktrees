@@ -113,6 +113,7 @@ export function createWorktreeManager(
   let ready: Promise<void> | undefined
   let started = false
   let worktreesUnavailable = false
+  let inventoryRefreshed = false
   let queue: Promise<unknown> = Promise.resolve()
 
   /** Serialize state transitions so create/move/remove cannot interleave. */
@@ -1045,13 +1046,69 @@ export function createWorktreeManager(
     }
   }
 
+  /**
+   * Reconcile the host's saved inventory once, on the first prompt. Doing it
+   * during setup would wait on the host activation that is running this
+   * plugin; by prompt time activation is complete. Stale rows for directories
+   * that no longer exist confuse the host's own worktree tools, and
+   * rediscovered directories make later adoption possible.
+   */
+  async function refreshInventoryOnceUnlocked(): Promise<void> {
+    if (inventoryRefreshed) return
+    inventoryRefreshed = true
+    try {
+      const before = await host.listWorktrees()
+      await host.refreshWorktrees()
+      const after = await host.listWorktrees()
+      const beforeSet = new Set(before.map((entry) => entry.directory))
+      const afterSet = new Set(after.map((entry) => entry.directory))
+      let pruned = 0
+      let discovered = 0
+      for (const directory of beforeSet) if (!afterSet.has(directory)) pruned += 1
+      for (const directory of afterSet) if (!beforeSet.has(directory)) discovered += 1
+      if (pruned > 0 || discovered > 0) {
+        logger.debug("worktree inventory refreshed", {
+          before: before.length,
+          after: after.length,
+          pruned,
+          discovered,
+        })
+      }
+    } catch (error) {
+      logger.warn("failed to refresh worktree inventory", { error: String(error) })
+    }
+  }
+
   async function ensure(sessionID: string): Promise<void> {
     await ensureReady()
-    await serialize(() => ensureUnlocked(sessionID))
+    await serialize(async () => {
+      await refreshInventoryOnceUnlocked()
+      await ensureUnlocked(sessionID)
+    })
   }
 
   async function handle(event: RelevantEvent): Promise<void> {
     await ensureReady()
+
+    if (event.type === "worktree.updated") {
+      if (event.data.projectID && event.data.projectID !== host.projectID) return
+      await serialize(async () => {
+        let changed = false
+        for (const record of [...records.values()]) {
+          if (record.state === "removing") continue
+          if (await host.pathExists(record.directory)) continue
+          records.delete(record.sessionID)
+          changed = true
+          logger.warn("recorded worktree directory is missing; dropped record", {
+            sessionID: record.sessionID,
+            directory: record.directory,
+            recovery: "recreated on the next prompt",
+          })
+        }
+        if (changed) await persist()
+      })
+      return
+    }
 
     if (event.type === "session.created") {
       if (event.data.projectID && event.data.projectID !== host.projectID) return

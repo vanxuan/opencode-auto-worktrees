@@ -325,6 +325,35 @@ test("debug logging records resolved setup and guard decisions", async (t) => {
   )
 })
 
+test("project settings diagnostics reach the logFile configured by the settings file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "auto-worktrees-settings-log-"))
+  try {
+    mkdirSync(join(root, ".opencode"), { recursive: true })
+    const logFile = join(root, "settings-debug.log")
+    writeFileSync(
+      join(root, ".opencode", "auto-worktrees.json"),
+      JSON.stringify({ logLevel: "debug", logFile, worktrees: { enabled: false } }),
+    )
+    const h = harness({ directory: root, canonical: root, options: {} })
+    const cleanup = await setup(h)
+
+    await h.hook?.({ sessionID: "ses_2", tool: "read", input: {} })
+    await cleanup?.()
+
+    const lines = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+    const loaded = lines.find((line) => line.message === "project settings loaded")
+    assert.ok(loaded, "settings load diagnostic must be in the configured logFile")
+    assert.ok(Array.isArray(loaded.keys) && loaded.keys.includes("logLevel"))
+    assert.ok(lines.every((line) => line.projectID === "proj_1" && line.checkout === root))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("worktree mode registers the guard, writer tool, and prompt hook, then cleans up", async () => {
   const h = harness({ repo: true, options: { worktrees: { enabled: true, createBranch: false } } })
   const cleanup = await setup(h)

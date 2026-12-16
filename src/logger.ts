@@ -101,3 +101,34 @@ export const silentLogger: Logger = {
   warn: () => {},
   error: () => {},
 }
+
+/**
+ * Hold log lines until the effective options (and therefore the real sink)
+ * are known. Project settings can configure `logLevel` and `logFile`, so a
+ * line emitted while reading them cannot use the bootstrap logger without
+ * losing it when only the settings file enables logging.
+ */
+export function createBufferedLogger(): {
+  logger: Logger
+  replay(target: Logger): void
+} {
+  const entries: {
+    level: Level
+    message: string
+    details?: Record<string, unknown>
+  }[] = []
+  const push = (level: Level) => (message: string, details?: Record<string, unknown>) => {
+    entries.push(details === undefined ? { level, message } : { level, message, details })
+  }
+  return {
+    logger: {
+      debug: push("debug"),
+      info: push("info"),
+      warn: push("warn"),
+      error: push("error"),
+    },
+    replay(target) {
+      for (const entry of entries) target[entry.level](entry.message, entry.details)
+    },
+  }
+}
