@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.7 - 2026-12-21
+
+- **Clearer reader denial for Code Mode.** In the 2026-12-21 Magento window
+  after 0.2.6 (792 records, 772 guard decisions, 3 blocked mutations, zero
+  shell denials, zero warnings), all three blocks were readers calling
+  `execute` immediately before claiming the writer; the generic reason `tool
+  mutates the workspace` does not describe Code Mode. `classifyTool("execute")`
+  now returns `Code Mode can run writer tools or fetch`, which flows into both
+  the guard log and the error message the agent sees. Denial behavior is
+  unchanged and still tells the session to claim the writer.
+- **`enabled` log line parity.** The info-level `enabled` line now includes
+  `logMaxBytes`, matching `resolved`, so a reload line shows the rotation limit
+  without needing the preceding debug entry.
+- Validation: 155 tests on Node 24.23.0, typecheck clean; guard test covers the
+  execute reason and the debug-log test asserts `enabled.logMaxBytes`.
+
 ## 0.2.6 - 2026-12-21
 
 - **Read-only shell splitting ignored quotes.** The allowlist splitter used raw

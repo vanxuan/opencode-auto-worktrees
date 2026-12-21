@@ -184,7 +184,6 @@ test("classifyTool blocks every mutating tool by default", () => {
     "patch",
     "apply_patch",
     "multiedit",
-    "execute",
     "image_generate",
     "experimental_image_generate",
     "automation",
@@ -206,6 +205,10 @@ test("classifyTool blocks every mutating tool by default", () => {
       tool,
     )
   }
+  assert.deepEqual(classifyTool("execute", {}, options()), {
+    blocked: true,
+    reason: "Code Mode can run writer tools or fetch",
+  })
 })
 
 test("classifyTool applies shell policy", () => {

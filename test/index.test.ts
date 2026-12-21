@@ -307,6 +307,11 @@ test("debug logging records resolved setup and guard decisions", async (t) => {
   assert.ok(lines.some((line) => line.message === "resolved" && line.mode === "enforce"))
   assert.ok(
     lines.some(
+      (line) => line.message === "enabled" && typeof line.logMaxBytes === "number",
+    ),
+  )
+  assert.ok(
+    lines.some(
       (line) =>
         line.message === "guard decision" &&
         line.sessionID === "ses_2" &&

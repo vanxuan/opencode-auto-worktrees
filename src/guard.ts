@@ -183,6 +183,9 @@ export function classifyTool(tool: string, input: unknown, options: Options): To
       : { blocked: false }
   }
 
+  if (tool === "execute") {
+    return { blocked: true, reason: "Code Mode can run writer tools or fetch" }
+  }
   if (MUTATING_TOOLS.has(tool)) {
     return { blocked: true, reason: "tool mutates the workspace" }
   }

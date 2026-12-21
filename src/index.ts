@@ -325,6 +325,7 @@ export default Plugin.define({
       autoClaim: options.autoClaim,
       autoPromote: options.autoPromote,
       blockSubagents: options.blockSubagents,
+      logMaxBytes: options.logMaxBytes,
       worktrees: worktrees !== undefined,
     })
 
