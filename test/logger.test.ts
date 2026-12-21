@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
-import { compositeLogger, silentLogger, withContext } from "../src/logger.js"
+import { compositeLogger, fileLogger, rotateLogFile, silentLogger, withContext } from "../src/logger.js"
 import { memoryLogger } from "./helpers.js"
 
 test("withContext stamps every line and lets line details win", () => {
@@ -51,4 +54,29 @@ test("compositeLogger forwards each line to every sink", () => {
 
   assert.deepEqual(first.entries, [{ level: "info", message: "hello", details: { a: 1 } }])
   assert.deepEqual(second.entries, [{ level: "info", message: "hello", details: { a: 1 } }])
+})
+
+test("rotateLogFile moves an oversized log to .1 and fileLogger rotates on startup", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "auto-worktrees-log-"))
+  const path = join(dir, "plugin.log")
+  try {
+    await writeFile(path, "old\n".repeat(100), "utf8")
+    assert.equal(await rotateLogFile(path, 10_000), false)
+    assert.equal(await rotateLogFile(path, 100), true)
+    assert.equal(await readFile(`${path}.1`, "utf8"), "old\n".repeat(100))
+    await assert.rejects(readFile(path, "utf8"))
+
+    await writeFile(path, "x\n".repeat(100), "utf8")
+    const logger = fileLogger("info", path, 50)
+    logger.info("first line", { n: 1 })
+    await logger.flush?.()
+    const rotated = await readFile(`${path}.1`, "utf8")
+    const current = await readFile(path, "utf8")
+    assert.match(rotated, /^x\n/)
+    const line = JSON.parse(current.trim())
+    assert.equal(line.message, "first line")
+    assert.equal(line.n, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

@@ -27,8 +27,20 @@ export interface Manager {
   detach(sessionID: string): Promise<void>
   /** Whether this session (or an ancestor) is the writer. */
   isWriter(sessionID: string): Promise<boolean>
+  /** Guard counters since setup, summarized in the `stopped` log line. */
+  stats(): GuardStats
   /** Throw when a read-only session attempts a mutating tool call. */
   guard(input: { sessionID: string; tool: string; input: unknown }): Promise<void>
+}
+
+/** Guard decision totals since setup, broken down by tool. */
+export interface GuardStats {
+  readonly checked: number
+  readonly writer: number
+  readonly readerAllowed: number
+  readonly blocked: number
+  readonly warned: number
+  readonly byTool: Readonly<Record<string, { readonly allowed: number; readonly blocked: number }>>
 }
 
 export interface ManagerHooks {
@@ -65,6 +77,27 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
   let ready: Promise<void> | undefined
   let started = false
   let queue: Promise<unknown> = Promise.resolve()
+  let checked = 0
+  let writerAllowed = 0
+  let readerAllowed = 0
+  let blocked = 0
+  let warned = 0
+  const byTool = new Map<string, { allowed: number; blocked: number }>()
+  function count(tool: string, kind: "allowed" | "blocked"): void {
+    const entry = byTool.get(tool) ?? { allowed: 0, blocked: 0 }
+    entry[kind] += 1
+    byTool.set(tool, entry)
+  }
+  function guardStats(): GuardStats {
+    return {
+      checked,
+      writer: writerAllowed,
+      readerAllowed,
+      blocked,
+      warned,
+      byTool: Object.fromEntries(byTool),
+    }
+  }
 
   /** Serialize state transitions so two claims or events cannot interleave. */
   function serialize<T>(task: () => Promise<T>): Promise<T> {
@@ -583,7 +616,9 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
 
   async function guard(input: { sessionID: string; tool: string; input: unknown }): Promise<void> {
     await ensureReady()
+    checked += 1
     if (input.tool === WRITER_TOOL) {
+      count(input.tool, "allowed")
       logger.debug("guard decision", {
         sessionID: input.sessionID,
         tool: input.tool,
@@ -594,6 +629,7 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
     }
 
     if (await serialize(() => isOutsideManagedCheckout(input.sessionID))) {
+      count(input.tool, "allowed")
       logger.debug("guard decision", {
         sessionID: input.sessionID,
         tool: input.tool,
@@ -603,6 +639,8 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
       return
     }
     if (await serialize(() => isWriterUnlocked(input.sessionID))) {
+      writerAllowed += 1
+      count(input.tool, "allowed")
       logger.debug("guard decision", {
         sessionID: input.sessionID,
         tool: input.tool,
@@ -614,6 +652,8 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
 
     const decision = classifyTool(input.tool, input.input, host.options)
     if (!decision.blocked) {
+      readerAllowed += 1
+      count(input.tool, "allowed")
       logger.debug("guard decision", {
         sessionID: input.sessionID,
         tool: input.tool,
@@ -626,6 +666,8 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
 
     const writer = record?.writerSessionID
     if (host.options.mode === "warn") {
+      warned += 1
+      count(input.tool, "blocked")
       logger.warn("read-only session attempted a mutation", {
         sessionID: input.sessionID,
         tool: input.tool,
@@ -635,6 +677,8 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
       return
     }
 
+    blocked += 1
+    count(input.tool, "blocked")
     logger.info("blocked mutation from read-only session", {
       sessionID: input.sessionID,
       tool: input.tool,
@@ -660,6 +704,7 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
     release,
     detach,
     isWriter,
+    stats: guardStats,
     guard,
   }
 }

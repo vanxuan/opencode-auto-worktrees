@@ -44,6 +44,7 @@ test("parseOptions keeps valid values", () => {
     blockSubagents: false,
     logLevel: "debug",
     logFile: " /tmp/auto-worktrees.log ",
+    logMaxBytes: 2_000_000,
   })
 
   assert.deepEqual(parsed, {
@@ -58,6 +59,7 @@ test("parseOptions keeps valid values", () => {
     allowedTools: ["write", "edit"],
     blockSubagents: false,
     logLevel: "debug",
+    logMaxBytes: 2_000_000,
     logFile: "/tmp/auto-worktrees.log",
     worktrees: {
       enabled: true,

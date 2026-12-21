@@ -1,4 +1,4 @@
-import { appendFile } from "node:fs/promises"
+import { appendFile, rename, rm, stat } from "node:fs/promises"
 import type { Logger, LogLevel } from "./types.js"
 
 const RANK: Record<LogLevel, number> = {
@@ -36,19 +36,47 @@ export function consoleLogger(level: LogLevel): Logger {
  * server log, so an opt-in file is the only reliable way to inspect lifecycle
  * events in production.
  */
-export function fileLogger(level: LogLevel, path: string): Logger {
+/** How many appended lines between size checks after startup. */
+const ROTATE_CHECK_LINES = 500
+
+/**
+ * Rename `path` to `<path>.1` when it exceeds `maxBytes`, replacing the previous
+ * generation. Rotation is best effort: a failed stat or rename must never
+ * break logging.
+ */
+export async function rotateLogFile(path: string, maxBytes: number): Promise<boolean> {
+  if (!(maxBytes > 0)) return false
+  try {
+    const info = await stat(path)
+    if (info.size < maxBytes) return false
+    const rotated = `${path}.1`
+    await rm(rotated, { force: true })
+    await rename(path, rotated)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function fileLogger(level: LogLevel, path: string, maxBytes = 0): Logger {
   const threshold = RANK[level]
   // Appends are queued in call order and never awaited by the caller, so a
   // slow disk cannot stall a hook. `flush` drains the queue for cleanup.
   let pending: Promise<void> = Promise.resolve()
+  let writes = 0
+  pending = rotateLogFile(path, maxBytes).then(() => undefined)
   const emit = (minimum: LogLevel, method: Level, message: string, details?: Record<string, unknown>): void => {
     if (threshold < RANK[minimum]) return
     const line = `${JSON.stringify({ ts: new Date().toISOString(), level: method, message, ...details })}\n`
-    pending = pending.then(() =>
-      appendFile(path, line, "utf8").catch(() => {
+    pending = pending.then(async () => {
+      try {
+        await appendFile(path, line, "utf8")
+      } catch {
         // Logging must never break the plugin lifecycle.
-      }),
-    )
+      }
+      writes += 1
+      if (maxBytes > 0 && writes % ROTATE_CHECK_LINES === 0) await rotateLogFile(path, maxBytes)
+    })
   }
 
   return {

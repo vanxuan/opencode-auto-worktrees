@@ -51,6 +51,7 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "which",
   "type",
   "printenv",
+  "env",
   "echo",
   "printf",
   "true",
@@ -114,6 +115,9 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "git branch -vv",
   "git branch -avv",
   "git branch --show-current",
+  "git branch --merged",
+  "git branch --no-merged",
+  "git branch --contains",
   "git remote -v",
   "git remote show",
   "git remote get-url",
@@ -128,6 +132,15 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "git stash list",
   "git stash show",
   "git reflog show",
+  "git rev-list",
+  "git ls-remote",
+  "ss",
+  "docker ps",
+  "php -v",
+  "php --version",
+  "composer --version",
+  "mysql --version",
+  "curl",
 ])
 
 export interface ToolDecision {
@@ -183,15 +196,121 @@ function shellCommand(input: unknown): string | undefined {
   return typeof command === "string" ? command : undefined
 }
 
+interface ShellScan {
+  readonly segments: readonly string[]
+  /** Same length per segment, with quoted/escaped content replaced by `_`. */
+  readonly structural: readonly string[]
+  readonly unterminated: boolean
+}
+
+/**
+ * Split a shell command on top-level operators, respecting single and double
+ * quotes and backslash escapes. The structural copy masks quoted and escaped
+ * characters so operator and flag checks never see text inside a string.
+ */
+function scanShell(command: string): ShellScan {
+  const segments: string[] = []
+  const structural: string[] = []
+  let raw = ""
+  let flat = ""
+  let quote: "'" | '"' | null = null
+  let escaped = false
+
+  const flush = (): void => {
+    const trimmedRaw = raw.trim()
+    if (trimmedRaw) {
+      segments.push(trimmedRaw)
+      structural.push(flat.trim())
+    }
+    raw = ""
+    flat = ""
+  }
+
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index]!
+    if (quote === "'") {
+      if (char === "'") {
+        quote = null
+        raw += char
+        flat += "_"
+      } else {
+        raw += char
+        flat += "_"
+      }
+      continue
+    }
+    if (quote === '"') {
+      if (escaped) {
+        raw += char
+        flat += "_"
+        escaped = false
+        continue
+      }
+      if (char === "\\") {
+        raw += char
+        flat += "_"
+        escaped = true
+        continue
+      }
+      if (char === '"') {
+        quote = null
+        raw += char
+        flat += "_"
+        continue
+      }
+      raw += char
+      flat += "_"
+      continue
+    }
+
+    if (escaped) {
+      raw += char
+      flat += "_"
+      escaped = false
+      continue
+    }
+    if (char === "\\") {
+      raw += char
+      flat += "_"
+      escaped = true
+      continue
+    }
+    if (char === "'" || char === '"') {
+      quote = char
+      raw += char
+      flat += "_"
+      continue
+    }
+    if (char === "\n" || char === ";") {
+      flush()
+      continue
+    }
+    if (char === "&" || char === "|") {
+      const next = command[index + 1]
+      if (next === char) {
+        flush()
+        index += 1
+        continue
+      }
+      if (char === "|") {
+        flush()
+        continue
+      }
+      raw += char
+      flat += char
+      continue
+    }
+    raw += char
+    flat += char
+  }
+
+  flush()
+  return { segments, structural, unterminated: quote !== null || escaped }
+}
+
 /** Split a command into independently checked pipeline/list segments. */
 export function splitShellSegments(command: string): string[] {
-  return command
-    .replace(/\r\n?/g, "\n")
-    .replace(/\|\|/g, "\n")
-    .replace(/&&/g, "\n")
-    .split(/[;|\n]/)
-    .map((segment) => segment.trim())
-    .filter(Boolean)
+  return [...scanShell(command.replace(/\r\n?/g, "\n")).segments]
 }
 
 /** Whether every segment of `command` is an allowed read-only command. */
@@ -202,14 +321,17 @@ export function isReadOnlyShellCommand(command: string, extra: readonly string[]
   }
 
   const prefixes = normalizePrefixes([...DEFAULT_READ_ONLY_COMMANDS, ...extra])
-  const segments = splitShellSegments(command)
-  if (segments.length === 0) return true
+  const scan = scanShell(command.replace(/\r\n?/g, "\n"))
+  if (scan.unterminated) return false
+  if (scan.segments.length === 0) return true
 
-  for (const raw of segments) {
+  for (let index = 0; index < scan.segments.length; index += 1) {
+    const raw = scan.segments[index]!
+    const masked = scan.structural[index]!
     if (raw.startsWith("!")) return false
     // File-descriptor duplication such as `2>&1` is not background execution
     // and cannot write a file; strip it before checking for shell `&` operators.
-    const withoutFdDup = raw.replace(/\d*>&\d+(?![A-Za-z0-9_])/g, "")
+    const withoutFdDup = masked.replace(/\d*>&\d+(?![A-Za-z0-9_])/g, "")
     if (withoutFdDup.includes("&")) return false
     if (hasUnsafeRedirection(withoutFdDup)) return false
 
@@ -219,10 +341,17 @@ export function isReadOnlyShellCommand(command: string, extra: readonly string[]
     const normalized = normalizeGitInvocation(segment)
     const prefix = matchPrefix(normalized, prefixes)
     if (!prefix) return false
-    if (!segmentIsSafe(normalized, prefix)) return false
+    const structural = maskQuoted(stripEnvAssignments(normalized))
+    if (!segmentIsSafe(normalized, prefix, structural)) return false
   }
 
   return true
+}
+
+/** Mask quoted and escaped text in one already-isolated segment. */
+function maskQuoted(text: string): string {
+  const scan = scanShell(text)
+  return scan.structural.join(" ")
 }
 
 function normalizePrefixes(values: readonly string[]): string[] {
@@ -281,36 +410,42 @@ function hasUnsafeRedirection(segment: string): boolean {
 }
 
 /** Per-command flags that would turn a nominally read-only command into a writer. */
-function segmentIsSafe(segment: string, prefix: string): boolean {
-  const lower = segment.toLowerCase()
+function segmentIsSafe(segment: string, prefix: string, structural: string): boolean {
+  const lower = structural.toLowerCase()
 
-  if (prefix === "find" && /\s-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)(\s|$)/.test(segment)) {
+  if (prefix === "env" && structural.trim() !== "env") return false
+  if (prefix === "curl" && !isReadOnlyCurl(structural)) return false
+
+  if (prefix === "find" && /\s-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)(\s|$)/.test(structural)) {
     return false
   }
-  if (prefix === "rg" && /(^|\s)--pre(=|\s|$)/.test(segment)) return false
-  if (prefix.startsWith("sed") && /(^|\s)(-i|--in-place)(=|\s|$)/.test(segment)) return false
-  if (prefix === "sort" && /(^|\s)(-o|--output)(=|\s|$)/.test(segment)) return false
-  if (prefix === "diff" && /(^|\s)--output(=|\s|$)/.test(segment)) return false
-  if (prefix === "tree" && /(^|\s)-o(\s|$)/.test(segment)) return false
-  if (prefix === "xxd" && /(^|\s)-r(\s|$)/.test(segment)) return false
-  if (prefix === "date" && /(^|\s)(-s|--set)(=|\s|$)/.test(segment)) return false
+  if (prefix === "rg" && /(^|\s)--pre(=|\s|$)/.test(structural)) return false
+  if (prefix.startsWith("sed") && /(^|\s)(-i|--in-place)(=|\s|$)/.test(structural)) return false
+  if (prefix === "sort" && /(^|\s)(-o|--output)(=|\s|$)/.test(structural)) return false
+  if (prefix === "diff" && /(^|\s)--output(=|\s|$)/.test(structural)) return false
+  if (prefix === "tree" && /(^|\s)-o(\s|$)/.test(structural)) return false
+  if (prefix === "xxd" && /(^|\s)-r(\s|$)/.test(structural)) return false
+  if (prefix === "date" && /(^|\s)(-s|--set)(=|\s|$)/.test(structural)) return false
 
   if (prefix.startsWith("git")) {
-    if (/(^|\s)(-c|--config-env|--exec-path)(\s|=|$)/.test(segment)) return false
-    if (/(^|\s)--output(=|\s|$)/.test(segment)) return false
-    if (/(^|\s)--ext-diff(\s|$)/.test(segment)) return false
-    if (/\bgit\s+fsck\b/.test(lower) && /(^|\s)--lost-found(\s|$)/.test(segment)) return false
+    if (/(^|\s)(-c|--config-env|--exec-path)(\s|=|$)/.test(structural)) return false
+    if (/(^|\s)--output(=|\s|$)/.test(structural)) return false
+    if (/(^|\s)--ext-diff(\s|$)/.test(structural)) return false
+    if (/\bgit\s+ls-remote\b/.test(lower) && /(^|\s)--upload-pack(=|\s|$)/.test(structural)) {
+      return false
+    }
+    if (/\bgit\s+fsck\b/.test(lower) && /(^|\s)--lost-found(\s|$)/.test(structural)) return false
     if (
       /\bgit\s+branch\b/.test(lower) &&
       /(^|\s)(-d|-D|-m|-M|-c|-C|--delete|--move|--copy|--set-upstream-to|--unset-upstream|-u|--edit-description|--force)(\s|=|$)/.test(
-        segment,
+        structural,
       )
     ) {
       return false
     }
     if (
       /\bgit\s+tag\b/.test(lower) &&
-      /(^|\s)(-d|--delete|-f|--force|-a|--annotate|-s|--sign|-m|--message)(\s|=|$)/.test(segment)
+      /(^|\s)(-d|--delete|-f|--force|-a|--annotate|-s|--sign|-m|--message)(\s|=|$)/.test(structural)
     ) {
       return false
     }
@@ -322,7 +457,7 @@ function segmentIsSafe(segment: string, prefix: string): boolean {
     }
     if (
       /\bgit\s+config\b/.test(lower) &&
-      /(^|\s)(--unset|--add|--replace-all|--rename-section|--remove-section)(\s|=|$)/.test(segment)
+      /(^|\s)(--unset|--add|--replace-all|--rename-section|--remove-section)(\s|=|$)/.test(structural)
     ) {
       return false
     }
@@ -332,4 +467,62 @@ function segmentIsSafe(segment: string, prefix: string): boolean {
   }
 
   return true
+}
+
+const CURL_FORBIDDEN_SHORT = new Set(["o", "O", "T", "d", "F", "K", "c", "D", "X"])
+const CURL_FORBIDDEN_LONG = new Set([
+  "output",
+  "output-dir",
+  "remote-name",
+  "remote-name-all",
+  "upload-file",
+  "data",
+  "data-raw",
+  "data-binary",
+  "data-urlencode",
+  "data-ascii",
+  "form",
+  "form-string",
+  "config",
+  "cookie-jar",
+  "dump-header",
+  "request",
+  "json",
+  "next",
+  "libcurl",
+  "trace",
+  "trace-ascii",
+  "stderr",
+  "etag-save",
+  "hsts",
+  "alt-svc",
+])
+
+/**
+ * Only header-only (`-I`/`--head`) curl calls are read-only: no output files,
+ * request bodies, method overrides, config files, or trace files. A curl
+ * without `-I` has no safe read-only form here and fails closed.
+ */
+function isReadOnlyCurl(structural: string): boolean {
+  const tokens = structural.trim().split(/\s+/).slice(1)
+  let head = false
+  for (const token of tokens) {
+    if (token === "--head") {
+      head = true
+      continue
+    }
+    if (token.startsWith("--")) {
+      if (CURL_FORBIDDEN_LONG.has(token.slice(2).split("=")[0]!)) return false
+      continue
+    }
+    if (token.startsWith("-") && token.length > 1) {
+      if (token.startsWith("--")) return false
+      for (let index = 1; index < token.length; index += 1) {
+        const flag = token[index]!
+        if (CURL_FORBIDDEN_SHORT.has(flag)) return false
+        if (flag === "I") head = true
+      }
+    }
+  }
+  return head
 }

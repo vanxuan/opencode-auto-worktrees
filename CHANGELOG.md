@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.6 - 2026-12-21
+
+- **Read-only shell splitting ignored quotes.** The allowlist splitter used raw
+  `||`/`&&`/`|`/`;`/newline splitting, so a pipe or `&` inside a quoted
+  argument became a fake segment and a quoted `;`/`|` header or compact format
+  string made an otherwise read-only command fail. In the 2026-12-21 Magento
+  window (4,732 records, 4,589 debug / 139 info / 4 warn, 1.33 MB) the session
+  `ses_d68bb90ddffec3Vugxr4va70BG` lost inspection calls on
+  `docker ps -a --format 'table {{.Names}}\t...' 2>&1 | head` and
+  `ss -ltnp | grep -E ':(3000|4000)\s' || echo ...`; across the DB snapshot 51
+  read-only denials occurred (44 shell, 7 non-shell) and both calls now pass.
+  Splitting now respects single/double quotes and backslash escapes, masks
+  quoted text before operator/flag checks, treats `&` outside quotes as unsafe,
+  and fails closed on an unterminated quote or command substitution.
+- **Expanded read-only command coverage with per-command guards.** Added
+  `git ls-remote` (without `--upload-pack`), `git rev-list`, `ss`, `docker ps`,
+  `php -v`/`--version`, `composer --version`, `mysql --version`, and
+  header-only `curl` (`-I`/`--head` only; output/body/method/config/trace flags
+  reject, bare `curl` rejects). Also allowed `git branch --merged`,
+  `--no-merged`, and `--contains` listing and rejected `env` with a command.
+- **`logFile` rotation.** Added `logMaxBytes` (default 10,000,000; `0`
+  disables), rotating to `<path>.1` at startup and every 500 appended lines.
+  Debug guard lines were 92% of the Magento log; at 1.33 MB over six days it
+  would otherwise grow without bound.
+- **`stopped` summary is info-level and carries guard totals** (`checked`,
+  `writer`, `readerAllowed`, `blocked`, `warned`, `byTool`), so a window's
+  allow/deny counts are available without scanning every debug line.
+- **Validation.** 155 tests on Node 24.23.0, typecheck clean; new guard cases
+  cover quoted separators, curl/data/upload-pack/stdin-mutation rejections, and
+  logger tests cover rotation and startup rotation.
+
 ## 0.2.5 - 2026-12-16
 
 - Read-only shell checks no longer reject common inspection commands because of

@@ -146,6 +146,7 @@ If you prefer to register the plugin in the global config instead, the same cano
 | `worktrees.continueLastSession` | boolean | `true` | TUI companion: when `opencode -c` finds no session in the launch checkout, open the newest top-level session in the same project, including sessions isolated in worktrees. |
 | `logLevel` | `"silent"` \| `"error"` \| `"info"` \| `"debug"` | `"error"` | Plugin log verbosity. `debug` adds per-call guard and lifecycle decision traces. |
 | `logFile` | string | unset | Optional JSON-lines diagnostics file; the host does not capture plugin console output. |
+| `logMaxBytes` | number | `10000000` | Rotate the `logFile` to `<path>.1` when it reaches this size, replacing the previous generation. `0` disables rotation. Checked at startup and every 500 appended lines. |
 
 Unknown options and wrong-typed values fall back to defaults. `shellAllow`, `blockedTools`, and `allowedTools` accept arrays or comma-separated strings; values are trimmed and deduplicated.
 
@@ -245,11 +246,19 @@ Set `logLevel: "debug"` with a `logFile` to collect decision traces for tuning:
 - `worktree inventory refreshed` — emitted when the one-time refresh on the first prompt changed the host inventory, with `before`, `after`, `pruned`, and `discovered` counts. A failure is logged as `failed to refresh worktree inventory` and does not block the prompt. A record dropped because a `worktree.updated` event found its directory missing uses the same `recorded worktree directory is missing; dropped record` warning as startup reconciliation.
 - `worktree reconciliation complete` — the single startup summary: `records`, `active`, `pending`, `removing`, `moved`, `removed`, `dropped`, `discovered`, `adopted`, and `durationMs`.
 - `worktree removed` — `dirtyFiles`, `createdBranch`, and `deletedBranch` (`null` when cleanup was not attempted). `removing a dirty worktree; uncommitted changes will be discarded` or `worktree has uncommitted changes; removal may fail` warns before a dirty removal; `deleted worktree branch` / `worktree branch left in place` report cleanup.
-- `stopped` — `uptimeMs`, the package `version`, and whether worktrees were active. Cleanup drains the file sink before returning, so this line is not lost when the process exits right after.
+- `stopped` — `uptimeMs`, the package `version`, whether worktrees were active, and guard totals (`checked`, `writer`, `readerAllowed`, `blocked`, `warned`, `byTool`) since setup. Cleanup drains the file sink before returning, so this line is not lost when the process exits right after.
 
 Every line also carries `projectID`, `checkout`, and `pid`, so several checkouts and plugin processes can share one `logFile` and still be attributed. `writer session.moved` and `worktree session.moved` handle each distinct move once even though the host emits the event more than once, and events carrying another `projectID` are ignored. `skipped: isolated checkout` and `no canonical session available to claim writer` are debug lines: both describe the normal steady state when every session is already isolated.
 
-Debug adds one line per guarded tool call, so rotate or truncate `logFile`. The plugin log is separate from the host server log; for host-level diagnostics set `OPENCODE_LOG_LEVEL=DEBUG` and inspect `~/.local/share/opencode/log/opencode.log` (`role=server`).
+Debug adds one line per guarded tool call, so set `logMaxBytes` to cap the file or rotate/truncate `logFile`. The plugin log is separate from the host server log; for host-level diagnostics set `OPENCODE_LOG_LEVEL=DEBUG` and inspect `~/.local/share/opencode/log/opencode.log` (`role=server`).
+
+## Read-only shell rules
+
+In `shell: "read-only"`, commands are split on `;`, `&&`, `||`, `|`, and newlines outside quotes, with single/double quotes and backslash escapes respected. Quoted text is masked before operator and flag checks, so a pipe or `&` inside a quoted argument (`--format 'a|b'`, `'a&b'`, `grep -E 'x|y'`) is data, and `2>&1` is treated as file-descriptor duplication rather than background execution. Command substitution (`` ` ``, `$(`, `<(` , `>(`) and an unterminated quote fail closed.
+
+Each segment must match a read-only command prefix. Built-ins include the usual inspection tools plus `git` read-only subcommands (`status`, `log`, `diff`, `show`, `blame`, `branch` listing, `remote -v`, `ls-remote`, `rev-list`, `stash list/show`, `reflog show`), `ss`, `docker ps`, `curl` in header-only mode, `php -v`, `composer --version`, and `mysql --version`. `npm test`-style project commands go in `shellAllow`.
+
+Per-command safety checks still fail closed on mutating flags (`find -delete/-exec`, `sed -i`, `sort -o`, `git -c`, `git branch -D`, `git tag -f`, `git remote set-url`, `git config --unset`, `git stash push`, and so on). `curl` is allowed only with `-I`/`--head` and without output-file, request-body, method, config, or trace flags; a bare `curl` without `-I` is rejected. `env` is only accepted with no command argument.
 
 ## Architecture
 

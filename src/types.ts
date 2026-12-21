@@ -61,6 +61,8 @@ export interface Options {
   readonly logLevel: LogLevel
   /** Optional JSON-lines log file (console output is not captured by the host). */
   readonly logFile?: string
+  /** Rotate the log file to `<path>.1` above this size; `0` disables rotation. */
+  readonly logMaxBytes: number
 }
 
 export type LogLevel = "silent" | "error" | "info" | "debug"

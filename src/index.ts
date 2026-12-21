@@ -165,7 +165,7 @@ export default Plugin.define({
       const bootstrapSink = bootstrapOptions.logFile
         ? compositeLogger(
             consoleLogger(bootstrapOptions.logLevel),
-            fileLogger(bootstrapOptions.logLevel, bootstrapOptions.logFile),
+            fileLogger(bootstrapOptions.logLevel, bootstrapOptions.logFile, bootstrapOptions.logMaxBytes),
           )
         : consoleLogger(bootstrapOptions.logLevel)
       const bootstrapLogger = withContext(bootstrapSink, context)
@@ -175,7 +175,7 @@ export default Plugin.define({
     }
     const logger = withContext(
       options.logFile
-        ? compositeLogger(consoleLogger(options.logLevel), fileLogger(options.logLevel, options.logFile))
+        ? compositeLogger(consoleLogger(options.logLevel), fileLogger(options.logLevel, options.logFile, options.logMaxBytes))
         : consoleLogger(options.logLevel),
       context,
     )
@@ -199,6 +199,7 @@ export default Plugin.define({
       allowedTools: options.allowedTools.length,
       logLevel: options.logLevel,
       logFile: options.logFile ?? null,
+      logMaxBytes: options.logMaxBytes,
       worktrees: {
         enabled: options.worktrees.enabled,
         namePrefix: options.worktrees.namePrefix,
@@ -331,10 +332,12 @@ export default Plugin.define({
       worktrees?.stop()
       manager?.stop()
       await disposeAll()
-      logger.debug("stopped", {
+      const guardStats = manager?.stats()
+      logger.info("stopped", {
         ...(version ? { version } : {}),
         uptimeMs: Date.now() - startedAt,
         worktrees: worktrees !== undefined,
+        ...(guardStats ? guardStats : {}),
       })
       // Drain the file sink so `stopped` is not lost when the process exits
       // right after cleanup.

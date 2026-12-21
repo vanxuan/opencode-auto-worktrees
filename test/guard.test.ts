@@ -54,6 +54,17 @@ test("isReadOnlyShellCommand accepts common inspection commands", () => {
     "ls /repo/.git/refs/heads/ 2>&1 | head -20",
     "git log -1 --oneline release/dryrun 2>&1 || true",
     "ls > /dev/null 2>&1",
+    // 2026-12-21 Magento read-only session: decorators after quotes and
+    // pipes inside quoted format strings.
+    "docker ps -a --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}' 2>&1 | head -40",
+    "ss -ltnp 2>/dev/null | grep -E ':(3000|3001|3100|4000|6379|8000|8080|9000)\\b' || true",
+    "curl -sS -I --max-time 20 https://swa-dryrun.acfc.com.vn/ | head -30",
+    "git ls-remote --heads origin | grep -E '634|develop|dryrun' | head -30",
+    "git log --oneline -5 origin/release/dryrun 2>/dev/null; git branch -r | grep -E 'dryrun|production' | head -20",
+    "php -v 2>&1; echo '---'; composer --version 2>&1",
+    "mysql --version",
+    "ls 'a&b'",
+    "ls \"a;b|c\"",
   ]
 
   for (const command of allowed) {
@@ -100,6 +111,23 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "bash -c 'ls'",
     "cat file | sh",
     "ls; rm -rf /",
+    // Malformed shell: a lone `&` inside quotes is allowed, a real one is not.
+    "ls && & sleep 1",
+    // curl is only read-only in header mode and never with output/body flags.
+    "curl -sS -o /tmp/home.json https://example.com/",
+    "curl -sS https://example.com/",
+    "curl -sS -X POST https://example.com/",
+    "curl -sS -d a=b https://example.com/",
+    "curl -sS -I -o /tmp/headers https://example.com/",
+    "curl -sS -I --output /tmp/headers https://example.com/",
+    "curl -sS -I -K config https://example.com/",
+    "env rm -rf /",
+    "env FOO=bar rm -rf /",
+    "mysql -e 'DELETE FROM sales_order' 2>/dev/null",
+    "git ls-remote --upload-pack='rm -rf /' origin",
+    "git -C /repo -c core.pager=cat status",
+    // Unterminated quotes fail closed.
+    "echo 'unterminated",
   ]
 
   for (const command of blocked) {

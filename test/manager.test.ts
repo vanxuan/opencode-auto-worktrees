@@ -440,6 +440,33 @@ test("guard allows the writer and blocks mutating tools for readers", async () =
   }
 })
 
+test("guard stats count writer, reader, and blocked decisions by tool", async () => {
+  const f = makeHost({
+    record: recordFor("ses_1"),
+    sessions: [session("ses_1"), session("ses_2")],
+  })
+  const manager = createManager(f.host, silentLogger)
+
+  await manager.guard({ sessionID: "ses_1", tool: "write", input: {} })
+  await manager.guard({ sessionID: "ses_2", tool: "write", input: {} }).catch(() => undefined)
+  await manager.guard({ sessionID: "ses_2", tool: "write", input: {} }).catch(() => undefined)
+  await manager.guard({ sessionID: "ses_2", tool: "shell", input: { command: "ls" } })
+  await manager.guard({ sessionID: "ses_2", tool: "read", input: {} })
+
+  assert.deepEqual(manager.stats(), {
+    checked: 5,
+    writer: 1,
+    readerAllowed: 2,
+    blocked: 2,
+    warned: 0,
+    byTool: {
+      write: { allowed: 1, blocked: 2 },
+      shell: { allowed: 1, blocked: 0 },
+      read: { allowed: 1, blocked: 0 },
+    },
+  })
+})
+
 test("guard allows sessions isolated in another checkout", async () => {
   const f = makeHost({
     record: recordFor("ses_1"),

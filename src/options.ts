@@ -22,6 +22,7 @@ export const DEFAULT_OPTIONS: Options = Object.freeze({
     continueLastSession: true,
   }),
   logLevel: "error",
+  logMaxBytes: 10_000_000,
 })
 
 const LOG_LEVELS: readonly LogLevel[] = ["silent", "error", "info", "debug"]
@@ -52,6 +53,11 @@ function stringList(value: unknown): readonly string[] {
 
 function enumeration<T extends string>(value: unknown, choices: readonly T[], fallback: T): T {
   return choices.find((choice) => choice === value) ?? fallback
+}
+
+function integer(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, Math.floor(value)))
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -102,6 +108,7 @@ export function parseOptions(raw: unknown): Options {
     blockSubagents: boolean(input.blockSubagents, DEFAULT_OPTIONS.blockSubagents),
     worktrees: worktreeOptions(input.worktrees),
     logLevel: enumeration(input.logLevel, LOG_LEVELS, DEFAULT_OPTIONS.logLevel),
+    logMaxBytes: integer(input.logMaxBytes, DEFAULT_OPTIONS.logMaxBytes, 0, 100_000_000),
     ...(writerSessionID ? { writerSessionID } : {}),
     ...(logFile ? { logFile } : {}),
   }
