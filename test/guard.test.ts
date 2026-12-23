@@ -65,6 +65,16 @@ test("isReadOnlyShellCommand accepts common inspection commands", () => {
     "mysql --version",
     "ls 'a&b'",
     "ls \"a;b|c\"",
+    // 2026-12-22 Magento reader: tool version checks after echo/which.
+    "which npx node npm playwright 2>&1 | head -10; echo \"===\"; node -v; npm -v 2>&1 | tail -2",
+    "node --version",
+    "npm --version",
+    // 2026-12-23 Magento reader: merge-base substitution inside git diff.
+    "git diff $(git merge-base HEAD MERGE_HEAD) HEAD -- app/code/Acfc/Foo.php",
+    "git diff $(git merge-base HEAD MERGE_HEAD) MERGE_HEAD -- app/code/Acfc/Foo.php",
+    "git -C \"/repo with space\" diff \"$(git rev-parse HEAD)\" -- src/a.ts",
+    "cat $(git rev-parse --show-toplevel)/package.json",
+    "echo '$(literal substitution text stays quoted)'",
   ]
 
   for (const command of allowed) {
@@ -105,7 +115,30 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "ls > /dev/null 2>errors.log",
     "echo `whoami`",
     "echo $(whoami)",
+    // Version commands are exact-only.
+    "node -v script.js",
+    "node --version --experimental",
+    "npm -v install",
+    "npm --version --global",
+    // Substitutions only allow a single safe value-producing read command.
     "diff <(ls) <(ls)",
+    "echo $(git status)",
+    "echo $(git log --oneline)",
+    "git diff $(echo --output=/tmp/pwn) HEAD",
+    "git diff $(git rev-parse --output=/tmp/pwn)",
+    "git diff $(git rev-parse HEAD; rm -rf /)",
+    "git -c core.pager=cat rev-parse HEAD",
+    "git diff $(git -c core.pager=cat rev-parse HEAD)",
+    "git diff $(git rev-parse $(git merge-base HEAD MERGE_HEAD))",
+    "git diff $(git rev-parse --default=--output=/tmp/pwn NOT_A_REF) HEAD",
+    "git diff $(git rev-parse --parseopt)",
+    "git diff $(git describe --tags)",
+    "git diff $(git rev-list --pretty=format:--output=/tmp/pwn HEAD)",
+    "git diff $(git rev-parse HEAD",
+    "git diff $((1 + 2))",
+    "cat $(git rev-parse HEAD) > out",
+    "echo \"$(git status --short)\"",
+    "echo \`git status\`",
     "ls &",
     "!ls",
     "bash -c 'ls'",

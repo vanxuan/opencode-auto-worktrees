@@ -13,7 +13,7 @@ import {
   type ToolInfo,
 } from "../src/adapter.js"
 import { DEFAULT_OPTIONS } from "../src/options.js"
-import { recordKey, worktreeStateKey } from "../src/store.js"
+import { checkoutRecordKey, recordKey, worktreeStateKey } from "../src/store.js"
 import type { WorktreeState, WriterRecord } from "../src/types.js"
 
 function memoryStorage() {
@@ -254,7 +254,10 @@ test("createHost persists records under a location-scoped key", async () => {
   await host.writeRecord(record)
 
   const key = recordKey("proj_1", "/project")
+  const checkoutKey = checkoutRecordKey("/project")
   assert.equal(key.startsWith("writer:proj_1:"), true)
+  assert.equal(checkoutKey.startsWith("writer:checkout:"), true)
+  assert.deepEqual(values.get(checkoutKey), record)
   assert.deepEqual(values.get(key), record)
   assert.deepEqual(await host.readRecord(), record)
 
@@ -267,7 +270,32 @@ test("createHost persists records under a location-scoped key", async () => {
   )
   assert.notEqual(recordKey("proj_1", "/other"), key)
   await other.writeRecord({ ...record, directory: "/other" })
-  assert.equal(values.size, 2)
+  assert.equal(values.size, 4)
+})
+
+test("createHost reads the checkout key after project re-identification and migrates legacy records", async () => {
+  const { values, storage } = memoryStorage()
+  const record: WriterRecord = {
+    directory: "/project",
+    projectID: "proj_old",
+    writerSessionID: "ses_1",
+    updatedAt: 1,
+    reason: "claim",
+  }
+  // Current project ID has no record yet; another project ID for the same
+  // directory is not readable directly, so the stable checkout key carries it.
+  await storage.set(checkoutRecordKey("/project"), record)
+  const host = createHost(context({ storage }), DEFAULT_OPTIONS)
+  assert.deepEqual(await host.readRecord(), record)
+
+  // A record written only under the legacy project key is still readable and
+  // gets mirrored to the stable checkout key on read.
+  const { values: legacyValues, storage: legacyStorage } = memoryStorage()
+  const legacy: WriterRecord = { ...record, projectID: "proj_1" }
+  await legacyStorage.set(recordKey("proj_1", "/project"), legacy)
+  const legacyHost = createHost(context({ storage: legacyStorage }), DEFAULT_OPTIONS)
+  assert.deepEqual(await legacyHost.readRecord(), legacy)
+  assert.deepEqual(legacyValues.get(checkoutRecordKey("/project")), legacy)
 })
 
 test("getSessionAnywhere propagates API failures", async () => {

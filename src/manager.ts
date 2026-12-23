@@ -227,14 +227,19 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
   async function initialize(): Promise<void> {
     try {
       const stored = await host.readRecord()
-      if (stored && (stored.directory !== host.directory || stored.projectID !== host.projectID)) {
+      if (stored && stored.directory !== host.directory) {
         logger.warn("ignoring writer record for another checkout", {
           storedDirectory: stored.directory,
           directory: host.directory,
         })
         record = undefined
       } else {
-        record = stored
+        // The checkout-scoped key can outlive a host project ID change for the
+        // same directory; adopt it under the current project ID in memory.
+        record =
+          stored && stored.projectID !== host.projectID
+            ? { ...stored, projectID: host.projectID }
+            : stored
       }
       logger.debug("writer state", {
         found: stored !== undefined,

@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.2.8 - 2026-12-23
+
+- **Safe `$(...)` command substitution inside read-only shell calls.** The
+  2026-12-23 Magento reader session resolving a merge conflict lost two
+  `git diff $(git merge-base HEAD MERGE_HEAD) ...` calls to the blanket command
+  substitution rejection. `$(...)` is now validated instead of rejected: only a
+  single read-only value-producing inner command (`git merge-base`, restricted
+  `git rev-parse`, exact `git branch --show-current`, or `pwd`) is accepted and
+  replaced with a placeholder before the outer command is checked. Arbitrary
+  inner commands, output-formatting or fallback flags (`--default`, `--parseopt`,
+  `--pretty`), `echo`/flag-generating substitutions, nested substitutions,
+  arithmetic expansion, backticks, and process substitution still fail closed.
+  Single-quoted literal `$(...)` is data, as in the shell.
+- **Exact runtime version checks for read-only sessions.** The 2026-12-22
+  Magento reader command `which npx node npm playwright ...; node -v; npm -v`
+  was denied because `node -v` and `npm -v` were not allowlisted. Added
+  exact-only `node -v`/`--version` and `npm -v`/`--version`; extra arguments
+  (`node -v script.js`, `npm --version install`) remain rejected. `npx --help`,
+  curl body/output, and Code Mode stay blocked by policy.
+- **Writer record survives project re-identification.** On 2026-12-21 the host
+  created a new project ID for the same `/var/www/html/ecom-headless` directory
+  (40 sessions stayed under the old ID, 11 under the new one), so the
+  project-ID-scoped `writer:<projectID>:<hash>` key looked empty (`writer state`
+  `found:false`, then `writer auto-claimed`) and left the old key orphaned. Writer
+  records now live under a checkout-scoped `writer:checkout:<hash>` key with
+  fallback migration from the legacy key, are mirrored to the legacy key for
+  compatibility, and are adopted across project IDs for the same directory.
+  Worktree state stays project-scoped because host worktree inventory is
+  project-scoped; orphaned worktree directories from the old project ID remain
+  an operational cleanup item.
+- Validation: 158 tests on Node 24.23.0, typecheck clean; new guard tests cover
+  the observed rejection commands and substitution bypass attempts, adapter
+  tests cover checkout-key migration and legacy fallback, and manager tests
+  cover adopting a writer record after project re-identification.
+
 ## 0.2.7 - 2026-12-21
 
 - **Clearer reader denial for Code Mode.** In the 2026-12-21 Magento window

@@ -3,7 +3,13 @@ import { existsSync } from "node:fs"
 import path from "node:path"
 import { promisify } from "node:util"
 import { copyFiles as copyLocalFiles } from "./copy.js"
-import { isWorktreeState, isWriterRecord, recordKey, worktreeStateKey } from "./store.js"
+import {
+  checkoutRecordKey,
+  isWorktreeState,
+  isWriterRecord,
+  recordKey,
+  worktreeStateKey,
+} from "./store.js"
 import type { Host, Options, RelevantEvent, SessionSummary, WorktreeSummary } from "./types.js"
 
 const execFileAsync = promisify(execFile)
@@ -223,11 +229,27 @@ export function createHost(ctx: PluginContext, options: Options): Host {
     options,
 
     async readRecord() {
-      const value = await ctx.storage.get(recordKey(projectID, directory))
-      return isWriterRecord(value) ? value : undefined
+      const stable = await ctx.storage.get(checkoutRecordKey(directory))
+      if (isWriterRecord(stable) && stable.directory === directory) return stable
+      const legacy = await ctx.storage.get(recordKey(projectID, directory))
+      if (isWriterRecord(legacy) && legacy.directory === directory) {
+        // Best-effort migration to the checkout-scoped key. Reading still
+        // succeeds if the mirror write fails; the next write retries it.
+        try {
+          await ctx.storage.set(checkoutRecordKey(directory), legacy)
+        } catch {
+          // Ignore migration write failures; the legacy key remains readable.
+        }
+        return legacy
+      }
+      return undefined
     },
 
     async writeRecord(record) {
+      // Write the checkout-scoped key so a future project ID change for the
+      // same directory still finds the writer; mirror to the legacy key for
+      // compatibility with older plugin versions and existing readers.
+      await ctx.storage.set(checkoutRecordKey(directory), record)
       await ctx.storage.set(recordKey(projectID, directory), record)
     },
 

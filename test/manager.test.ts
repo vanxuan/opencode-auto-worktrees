@@ -121,6 +121,24 @@ test("startup keeps the writer record when the session list fails", async () => 
   }
 })
 
+test("startup adopts a writer record after project re-identification", async () => {
+  const f = makeHost({
+    record: { ...recordFor("ses_1"), projectID: "proj_2" },
+    sessions: [session("ses_1", { updatedAt: 1 })],
+  })
+  const manager = createManager(f.host, silentLogger)
+
+  await manager.start()
+  try {
+    const status = await manager.status("ses_1")
+    assert.equal(status.isWriter, true)
+    assert.equal(status.writerSessionID, "ses_1")
+    assert.equal(f.writes.length, 0)
+  } finally {
+    manager.stop()
+  }
+})
+
 test("startup replaces a writer that no longer exists", async () => {
   const f = makeHost({
     record: recordFor("ses_gone"),

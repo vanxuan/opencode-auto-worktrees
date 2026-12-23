@@ -4,19 +4,33 @@ import type { WorktreeRecord, WorktreeState, WriterRecord } from "./types.js"
 export const STORAGE_PREFIX = "writer:"
 export const WORKTREE_STORAGE_PREFIX = "worktrees:"
 
+function directoryHash(directory: string): string {
+  return createHash("sha256").update(directory).digest("hex").slice(0, 16)
+}
+
 /**
  * Storage is scoped by plugin id, but not necessarily by location. Hash the
  * checkout directory so two locations in the same project never share a writer.
+ * This legacy key keeps the project ID; the host can re-identify a project for
+ * the same directory, so writer records are read from (and mirrored to)
+ * `checkoutRecordKey` which omits the project ID.
  */
 export function recordKey(projectID: string, directory: string): string {
-  const hash = createHash("sha256").update(directory).digest("hex").slice(0, 16)
-  return `${STORAGE_PREFIX}${projectID}:${hash}`
+  return `${STORAGE_PREFIX}${projectID}:${directoryHash(directory)}`
+}
+
+/**
+ * Checkout-scoped writer key that survives OpenCode re-identifying the project
+ * for the same canonical directory (observed in the Magento container when a
+ * duplicate project row was created for `/var/www/html/ecom-headless`).
+ */
+export function checkoutRecordKey(directory: string): string {
+  return `${STORAGE_PREFIX}checkout:${directoryHash(directory)}`
 }
 
 /** One state document per canonical checkout, separate from the writer record. */
 export function worktreeStateKey(projectID: string, directory: string): string {
-  const hash = createHash("sha256").update(directory).digest("hex").slice(0, 16)
-  return `${WORKTREE_STORAGE_PREFIX}${projectID}:${hash}`
+  return `${WORKTREE_STORAGE_PREFIX}${projectID}:${directoryHash(directory)}`
 }
 
 function isWorktreeRecord(value: unknown): value is WorktreeRecord {

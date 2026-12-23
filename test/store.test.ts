@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { isWriterRecord, recordKey, STORAGE_PREFIX } from "../src/store.js"
+import { checkoutRecordKey, isWriterRecord, recordKey, STORAGE_PREFIX } from "../src/store.js"
 
 test("recordKey namespaces by project and checkout directory", () => {
   const first = recordKey("proj_1", "/project")
@@ -13,6 +13,17 @@ test("recordKey namespaces by project and checkout directory", () => {
   assert.notEqual(first, otherDirectory)
   assert.notEqual(first, otherProject)
   assert.match(first, /^writer:proj_1:[0-9a-f]{16}$/)
+})
+
+test("checkoutRecordKey is stable across project re-identification", () => {
+  const first = checkoutRecordKey("/project")
+  const second = checkoutRecordKey("/project")
+  const otherDirectory = checkoutRecordKey("/other")
+
+  assert.equal(first, second)
+  assert.notEqual(first, otherDirectory)
+  assert.match(first, /^writer:checkout:[0-9a-f]{16}$/)
+  assert.notEqual(first, recordKey("proj_1", "/project"))
 })
 
 test("isWriterRecord accepts complete records", () => {

@@ -140,7 +140,19 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "php --version",
   "composer --version",
   "mysql --version",
+  "node -v",
+  "node --version",
+  "npm -v",
+  "npm --version",
   "curl",
+])
+
+/** Version-only commands that must not take any extra arguments. */
+const EXACT_READ_ONLY_COMMANDS = new Set([
+  "node -v",
+  "node --version",
+  "npm -v",
+  "npm --version",
 ])
 
 export interface ToolDecision {
@@ -316,15 +328,202 @@ export function splitShellSegments(command: string): string[] {
   return [...scanShell(command.replace(/\r\n?/g, "\n")).segments]
 }
 
+/**
+ * Value-producing read-only commands whose output is a commit hash, branch
+ * name, or absolute path, safe to substitute into an outer read-only command
+ * such as `git diff $(git merge-base HEAD MERGE_HEAD) HEAD -- path`.
+ */
+const SAFE_SUBSTITUTION_PREFIXES: readonly string[] = [
+  "git merge-base",
+  "git rev-parse",
+  "git branch --show-current",
+  "pwd",
+]
+
+/** `git rev-parse` flags whose output cannot be an arbitrary string. */
+const SAFE_REV_PARSE_FLAGS = new Set([
+  "--verify",
+  "--short",
+  "--abbrev-ref",
+  "--show-toplevel",
+  "--git-dir",
+  "--git-common-dir",
+  "--absolute-git-dir",
+  "--is-inside-work-tree",
+  "--is-inside-git-dir",
+  "--is-bare-repository",
+  "--quiet",
+  "-q",
+])
+
+interface SubstitutionScan {
+  readonly command: string
+  readonly substitutions: readonly string[]
+  readonly unsafe: boolean
+}
+
+/** Index of the `)` matching the `(` at `open`, ignoring quoted/escaped parens. */
+function findClosingParen(command: string, open: number): number {
+  let depth = 0
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  for (let index = open; index < command.length; index += 1) {
+    const char = command[index]!
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (char === "\\" && quote !== "'") {
+      escaped = true
+      continue
+    }
+    if (quote === "'") {
+      if (char === "'") quote = null
+      continue
+    }
+    if (quote === '"') {
+      if (char === '"') quote = null
+      continue
+    }
+    if (char === "'" || char === '"') {
+      quote = char
+      continue
+    }
+    if (char === "(") depth += 1
+    else if (char === ")") {
+      depth -= 1
+      if (depth === 0) return index
+    }
+  }
+  return -1
+}
+
+/**
+ * Replace `$(...)` substitutions with a safe placeholder and return each inner
+ * command for validation. Single-quoted text is literal shell text; double
+ * quotes and unquoted text allow substitutions. Backticks and process
+ * substitution stay rejected by the caller; arithmetic expansion fails closed.
+ */
+function extractCommandSubstitutions(command: string): SubstitutionScan {
+  let text = ""
+  const substitutions: string[] = []
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index]!
+    if (escaped) {
+      text += char
+      escaped = false
+      continue
+    }
+    if (char === "\\" && quote !== "'") {
+      text += char
+      escaped = true
+      continue
+    }
+    if (quote === "'") {
+      text += char
+      if (char === "'") quote = null
+      continue
+    }
+    if (quote === '"') {
+      if (char === '"') {
+        quote = null
+        text += char
+        continue
+      }
+      if (char === "$" && command[index + 1] === "(") {
+        if (command[index + 2] === "(") return { command: text, substitutions, unsafe: true }
+        const end = findClosingParen(command, index + 1)
+        if (end === -1) return { command: text, substitutions, unsafe: true }
+        substitutions.push(command.slice(index + 2, end))
+        text += "_"
+        index = end
+        continue
+      }
+      text += char
+      continue
+    }
+    if (char === "'" || char === '"') {
+      quote = char
+      text += char
+      continue
+    }
+    if (char === "$" && command[index + 1] === "(") {
+      if (command[index + 2] === "(") return { command: text, substitutions, unsafe: true }
+      const end = findClosingParen(command, index + 1)
+      if (end === -1) return { command: text, substitutions, unsafe: true }
+      substitutions.push(command.slice(index + 2, end))
+      text += "_"
+      index = end
+      continue
+    }
+    text += char
+  }
+  return { command: text, substitutions, unsafe: quote !== null || escaped }
+}
+
+/** Only a single read-only value-producing command may run in `$(...)`. */
+function isSafeCommandSubstitution(command: string): boolean {
+  const trimmed = command.trim()
+  if (!trimmed) return false
+  if (
+    trimmed.includes("`") ||
+    trimmed.includes("$(") ||
+    trimmed.includes("<(") ||
+    trimmed.includes(">(")
+  ) {
+    return false
+  }
+  const scan = scanShell(trimmed)
+  if (scan.unterminated || scan.segments.length !== 1) return false
+  const raw = scan.segments[0]!
+  const masked = scan.structural[0]!
+  const withoutFdDup = masked.replace(/\d*>&\d+(?![A-Za-z0-9_])/g, "")
+  if (withoutFdDup.includes("&")) return false
+  if (hasUnsafeRedirection(withoutFdDup)) return false
+  const segment = stripEnvAssignments(raw)
+  if (!segment) return false
+  const normalized = normalizeGitInvocation(segment)
+  const compact = normalized.replace(/\s+/g, " ").trim()
+  const prefix = SAFE_SUBSTITUTION_PREFIXES.find(
+    (candidate) => compact === candidate || compact.startsWith(`${candidate} `),
+  )
+  if (!prefix) return false
+  if (prefix === "git branch --show-current" && compact !== prefix) return false
+  if (prefix === "pwd" && compact !== "pwd" && compact !== "pwd -P" && compact !== "pwd -L") {
+    return false
+  }
+  if (prefix === "git rev-parse") {
+    if (compact === prefix || /['"]/.test(compact)) return false
+    const args = compact.slice(prefix.length + 1).split(" ")
+    if (args.length === 0) return false
+    for (const arg of args) {
+      if (!arg) return false
+      if (!arg.startsWith("-")) continue
+      if (/^--short=\d+$/.test(arg)) continue
+      if (!SAFE_REV_PARSE_FLAGS.has(arg)) return false
+    }
+  }
+  return segmentIsSafe(normalized, prefix, maskQuoted(normalized))
+}
+
 /** Whether every segment of `command` is an allowed read-only command. */
 export function isReadOnlyShellCommand(command: string, extra: readonly string[] = []): boolean {
   if (!command.trim()) return true
-  if (command.includes("`") || command.includes("$(") || command.includes("<(") || command.includes(">(")) {
+  if (command.includes("`") || command.includes("<(") || command.includes(">(")) {
     return false
   }
 
+  const normalizedCommand = command.replace(/\r\n?/g, "\n")
+  const substitution = extractCommandSubstitutions(normalizedCommand)
+  if (substitution.unsafe) return false
+  for (const inner of substitution.substitutions) {
+    if (!isSafeCommandSubstitution(inner)) return false
+  }
+
   const prefixes = normalizePrefixes([...DEFAULT_READ_ONLY_COMMANDS, ...extra])
-  const scan = scanShell(command.replace(/\r\n?/g, "\n"))
+  const scan = scanShell(substitution.command)
   if (scan.unterminated) return false
   if (scan.segments.length === 0) return true
 
@@ -417,6 +616,13 @@ function segmentIsSafe(segment: string, prefix: string, structural: string): boo
   const lower = structural.toLowerCase()
 
   if (prefix === "env" && structural.trim() !== "env") return false
+  if (EXACT_READ_ONLY_COMMANDS.has(prefix)) {
+    const exact = structural
+      .replace(/\d*>&\d+(?![A-Za-z0-9_])/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+    if (exact !== prefix) return false
+  }
   if (prefix === "curl" && !isReadOnlyCurl(structural)) return false
 
   if (prefix === "find" && /\s-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)(\s|$)/.test(structural)) {
