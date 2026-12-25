@@ -157,7 +157,10 @@ export interface PluginContext {
 }
 
 function normalizeDirectory(directory: string): string {
-  const normalized = directory.replace(/\\/g, "/").replace(/\/+$/, "")
+  // On POSIX, backslash is an ordinary filename character; only Windows paths
+  // treat it as a separator.
+  const platformPath = process.platform === "win32" ? directory.replace(/\\/g, "/") : directory
+  const normalized = platformPath.replace(/\/+$/, "")
   return normalized || "/"
 }
 

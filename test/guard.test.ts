@@ -75,6 +75,13 @@ test("isReadOnlyShellCommand accepts common inspection commands", () => {
     "git -C \"/repo with space\" diff \"$(git rev-parse HEAD)\" -- src/a.ts",
     "cat $(git rev-parse --show-toplevel)/package.json",
     "echo '$(literal substitution text stays quoted)'",
+    // 2026-12-25 Magento reader: merge-tree inspection, rev-list pipeline in
+    // substitution, and xargs grep over find output.
+    "git merge-tree $(git merge-base HEAD origin/develop) HEAD origin/develop | grep -E '^(<<<<<<<|=======|>>>>>>>)' | head -50",
+    "git merge-tree --trivial-merge $(git merge-base HEAD origin/production) HEAD origin/production",
+    "git show --stat --oneline $(git rev-list --merges origin/production..HEAD | head -2) | head -40",
+    "git diff $(git rev-list --max-count=2 HEAD | tail -n 1) -- src/a.ts",
+    "find /var/www/html/magento -name '*.php' | xargs grep -l \"PrismRealStock\\|SelectCart\" 2>/dev/null | head -20",
   ]
 
   for (const command of allowed) {
@@ -134,7 +141,30 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "git diff $(git rev-parse --parseopt)",
     "git diff $(git describe --tags)",
     "git diff $(git rev-list --pretty=format:--output=/tmp/pwn HEAD)",
+    "git diff $(git rev-list HEAD | sh)",
+    "git diff $(git rev-list HEAD | sed -n 's/.*/--output=\\/tmp\\/pwn/p')",
+    "git diff $(git rev-list HEAD; rm -rf /)",
+    "git diff $(git rev-list --objects HEAD)",
+    "git diff $(git rev-list --objects-edge HEAD)",
+    "git diff $(git rev-list --pretty=oneline HEAD)",
+    "git diff $(git rev-list --oneline HEAD)",
+    "git diff $(git rev-list --header HEAD)",
+    "git diff $(git rev-list --format=%s HEAD)",
+    "git diff $(git rev-list --bisect-vars HEAD)",
+    "git diff $(git rev-list --disk-usage=human HEAD)",
+    "git diff $(git rev-list --output=/tmp/pwn HEAD)",
+    "git show $(git rev-list HEAD | tail -n +2)",
     "git diff $(git rev-parse HEAD",
+    // merge-tree --write-tree writes tree objects; abbreviations and stdin fail closed.
+    "git merge-tree --write-tree HEAD origin/develop",
+    "git merge-tree --write-tre HEAD origin/develop",
+    "git merge-tree --stdin",
+    "git merge-tree -X ours HEAD origin/develop",
+    "git merge-tree --strategy-option=ours HEAD origin/develop",
+    // xargs only runs an allowlisted grep, never arbitrary commands.
+    "find . -name '*.ts' | xargs rm",
+    "find . -name '*.ts' | xargs grep -l foo | xargs rm",
+    "find . -name '*.ts' | xargs -0 grep -l foo",
     "git diff $((1 + 2))",
     "cat $(git rev-parse HEAD) > out",
     "echo \"$(git status --short)\"",

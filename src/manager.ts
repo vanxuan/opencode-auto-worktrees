@@ -37,6 +37,8 @@ export interface Manager {
 export interface GuardStats {
   readonly checked: number
   readonly writer: number
+  readonly writerTool: number
+  readonly outsideCheckout: number
   readonly readerAllowed: number
   readonly blocked: number
   readonly warned: number
@@ -79,6 +81,8 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
   let queue: Promise<unknown> = Promise.resolve()
   let checked = 0
   let writerAllowed = 0
+  let writerToolAllowed = 0
+  let outsideCheckoutAllowed = 0
   let readerAllowed = 0
   let blocked = 0
   let warned = 0
@@ -92,6 +96,8 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
     return {
       checked,
       writer: writerAllowed,
+      writerTool: writerToolAllowed,
+      outsideCheckout: outsideCheckoutAllowed,
       readerAllowed,
       blocked,
       warned,
@@ -623,6 +629,7 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
     await ensureReady()
     checked += 1
     if (input.tool === WRITER_TOOL) {
+      writerToolAllowed += 1
       count(input.tool, "allowed")
       logger.debug("guard decision", {
         sessionID: input.sessionID,
@@ -634,6 +641,7 @@ export function createManager(host: Host, logger: Logger, hooks: ManagerHooks = 
     }
 
     if (await serialize(() => isOutsideManagedCheckout(input.sessionID))) {
+      outsideCheckoutAllowed += 1
       count(input.tool, "allowed")
       logger.debug("guard decision", {
         sessionID: input.sessionID,

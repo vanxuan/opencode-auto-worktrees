@@ -474,6 +474,8 @@ test("guard stats count writer, reader, and blocked decisions by tool", async ()
   assert.deepEqual(manager.stats(), {
     checked: 5,
     writer: 1,
+    writerTool: 0,
+    outsideCheckout: 0,
     readerAllowed: 2,
     blocked: 2,
     warned: 0,
@@ -483,6 +485,42 @@ test("guard stats count writer, reader, and blocked decisions by tool", async ()
       read: { allowed: 1, blocked: 0 },
     },
   })
+})
+
+test("guard stats reconcile writer-tool and outside-checkout calls", async () => {
+  const f = makeHost({
+    record: recordFor("ses_1"),
+    sessions: [
+      session("ses_1"),
+      session("ses_2"),
+      session("ses_wt", { directory: "/worktrees/session-ses_wt" }),
+    ],
+  })
+  const manager = createManager(f.host, silentLogger)
+
+  await manager.guard({ sessionID: "ses_2", tool: "writer", input: { action: "status" } })
+  await manager.guard({ sessionID: "ses_wt", tool: "write", input: {} })
+  await manager.guard({ sessionID: "ses_1", tool: "read", input: {} })
+
+  const stats = manager.stats()
+  assert.deepEqual(stats, {
+    checked: 3,
+    writer: 1,
+    writerTool: 1,
+    outsideCheckout: 1,
+    readerAllowed: 0,
+    blocked: 0,
+    warned: 0,
+    byTool: {
+      writer: { allowed: 1, blocked: 0 },
+      write: { allowed: 1, blocked: 0 },
+      read: { allowed: 1, blocked: 0 },
+    },
+  })
+  assert.equal(
+    stats.checked,
+    stats.writer + stats.writerTool + stats.outsideCheckout + stats.readerAllowed + stats.blocked + stats.warned,
+  )
 })
 
 test("guard allows sessions isolated in another checkout", async () => {

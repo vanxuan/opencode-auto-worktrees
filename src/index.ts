@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { Plugin } from "@opencode/plugin"
 import {
@@ -104,27 +105,37 @@ function writerTool(manager: Manager, logger: Logger): ToolInfo {
           ? (rawInput as { action?: unknown; reason?: unknown })
           : {}
 
+      const action = typeof input.action === "string" ? input.action : null
       logger.debug("writer tool", {
         sessionID: context.sessionID,
-        action: typeof input.action === "string" ? input.action : null,
+        action,
       })
 
-      if (input.action === "status") {
-        return { content: formatStatus(await manager.status(context.sessionID)) }
-      }
-      if (input.action === "claim") {
-        const status = await manager.claim(
-          context.sessionID,
-          typeof input.reason === "string" ? input.reason : undefined,
-        )
-        return { content: `You are now the writer.\n${formatStatus(status)}` }
-      }
-      if (input.action === "release") {
-        const status = await manager.release(context.sessionID)
-        return { content: `Writer released.\n${formatStatus(status)}` }
-      }
+      try {
+        if (input.action === "status") {
+          return { content: formatStatus(await manager.status(context.sessionID)) }
+        }
+        if (input.action === "claim") {
+          const status = await manager.claim(
+            context.sessionID,
+            typeof input.reason === "string" ? input.reason : undefined,
+          )
+          return { content: `You are now the writer.\n${formatStatus(status)}` }
+        }
+        if (input.action === "release") {
+          const status = await manager.release(context.sessionID)
+          return { content: `Writer released.\n${formatStatus(status)}` }
+        }
 
-      throw new Error(`${WRITER_TOOL}: action must be "status", "claim", or "release".`)
+        throw new Error(`${WRITER_TOOL}: action must be "status", "claim", or "release".`)
+      } catch (error) {
+        logger.warn("writer tool failed", {
+          sessionID: context.sessionID,
+          action,
+          error: String(error),
+        })
+        throw error
+      }
     },
   }
 }
@@ -145,12 +156,18 @@ export default Plugin.define({
 
   async setup(rawCtx) {
     const ctx = rawCtx as unknown as PluginContext
-    // Several checkouts and plugin processes can append to one logFile. Stamp
-    // every line with the instance identity so the file is attributable.
+    const startedAt = Date.now()
+    const version = await pluginVersion()
+    const setupId = randomUUID().slice(0, 8)
+    // Several checkouts, plugin processes, and overlapping reloads can append
+    // to one logFile. Stamp every line with the instance identity and loaded
+    // build so the file is attributable.
     const context = {
       projectID: ctx.location.project.id,
       checkout: ctx.location.directory,
       pid: process.pid,
+      ...(version ? { version } : {}),
+      setupId,
     }
     const buffered = createBufferedLogger()
     let options: Options
@@ -180,11 +197,8 @@ export default Plugin.define({
       context,
     )
     buffered.replay(logger)
-    const startedAt = Date.now()
-    const version = await pluginVersion()
 
     logger.debug("resolved", {
-      ...(version ? { version } : {}),
       directory: ctx.location.directory,
       canonical: ctx.location.project.canonical,
       projectID: ctx.location.project.id,
@@ -317,7 +331,6 @@ export default Plugin.define({
     }
 
     logger.info("enabled", {
-      ...(version ? { version } : {}),
       projectID: ctx.location.project.id,
       directory: ctx.location.directory,
       mode: options.mode,
@@ -335,7 +348,6 @@ export default Plugin.define({
       await disposeAll()
       const guardStats = manager?.stats()
       logger.info("stopped", {
-        ...(version ? { version } : {}),
         uptimeMs: Date.now() - startedAt,
         worktrees: worktrees !== undefined,
         ...(guardStats ? guardStats : {}),

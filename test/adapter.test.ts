@@ -115,6 +115,16 @@ function context(overrides: ContextOverrides = {}): PluginContext {
   }
 }
 
+test("isCanonicalLocation treats backslashes as separators only on Windows", () => {
+  const check = (directory: string, canonical: string) =>
+    isCanonicalLocation(context({ location: { directory, project: { id: "proj_1", canonical } } }))
+  if (process.platform === "win32") {
+    assert.equal(check("C:\\repo\\", "C:/repo"), true)
+  } else {
+    assert.equal(check("/project\\sub", "/project/sub"), false)
+  }
+})
+
 test("isCanonicalLocation normalizes trailing slashes and rejects worktrees", () => {
   assert.equal(
     isCanonicalLocation(

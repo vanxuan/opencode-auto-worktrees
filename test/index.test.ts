@@ -319,15 +319,54 @@ test("debug logging records resolved setup and guard decisions", async (t) => {
     ),
   )
   // Every line carries the instance identity, so a log shared by several
-  // checkouts and processes can be attributed.
+  // checkouts, processes, and overlapping reloads can be attributed.
   assert.ok(
     lines.every(
       (line) =>
         line.projectID === "proj_1" &&
         line.checkout === root &&
-        typeof line.pid === "number",
+        typeof line.pid === "number" &&
+        typeof line.version === "string" &&
+        line.version.length > 0 &&
+        typeof line.setupId === "string" &&
+        line.setupId.length > 0,
     ),
   )
+})
+
+test("writer tool failures are logged with the action and error", async () => {
+  const root = mkdtempSync(join(tmpdir(), "auto-worktrees-writer-log-"))
+  const logFile = join(root, "debug.log")
+  const h = harness({
+    directory: root,
+    canonical: root,
+    options: { logLevel: "debug", logFile },
+  })
+  const cleanup = await setup(h)
+  try {
+    const tool = h.tools.find((entry) => entry.name === "writer")
+    assert.ok(tool)
+    await assert.rejects(
+      tool.execute({ action: "release" }, { sessionID: "ses_1" }),
+      /Only the current writer can release/,
+    )
+    await cleanup?.()
+    const lines = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+    const failure = lines.find((line) => line.message === "writer tool failed")
+    assert.ok(failure, "failed writer tool call must appear in the log")
+    assert.equal(failure.sessionID, "ses_1")
+    assert.equal(failure.action, "release")
+    assert.match(String(failure.error), /Only the current writer can release/)
+    const setupIds = new Set(lines.map((line) => line.setupId))
+    assert.equal(setupIds.size, 1)
+  } finally {
+    await cleanup?.()
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test("project settings diagnostics reach the logFile configured by the settings file", async () => {

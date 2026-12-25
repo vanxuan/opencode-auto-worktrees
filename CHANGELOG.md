@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.2.9 - 2026-12-25
+
+- **Read-only allowlist coverage from the 2026-12-23..25 Magento window.**
+  The 0.2.8 window (5,376 records through 2026-12-25T03:43Z: 5,241 debug,
+  135 info, 49 blocked mutations, zero warnings/errors) left three read-only
+  inspection patterns denied: `git merge-tree` (trivial-merge conflict probing;
+  `--write-tree`, `--stdin`, `-X`/`--strategy-option`, and unknown/abbreviated
+  flags stay rejected), `xargs grep` over `find` output, and a
+  `$(git rev-list ... | head -2)` substitution inside `git show`. `git rev-list`
+  is now accepted in `$(...)` only with hash-only filter flags and an optional
+  `head`/`tail` line limiter; list/and/or operators, output-formatting or
+  object flags, and arbitrary pipeline stages stay rejected. The other 23 shell
+  denials in the window were literal `...` commands copied from the
+  context-clues `stubOldToolInputs` marker (fixed in context-clues 0.2.20);
+  auto-worktrees correctly failed closed.
+- **`stopped` guard totals reconcile.** `checked` counts writer-tool and
+  outside-checkout calls, but `writer`, `readerAllowed`, `blocked`, and `warned`
+  did not, so the 04:46Z Magento `stopped` line reported `checked: 13` against
+  category subtotals of 11 (two writer-tool calls). Added `writerTool` and
+  `outsideCheckout` counters so
+  `checked = writer + writerTool + outsideCheckout + readerAllowed + blocked + warned`.
+- **Every log line carries `version` and `setupId`.** Only setup lines had
+  `version`, so window filtering needed timestamps, and overlapping reloads on
+  one pid/checkout (PID 586 enabled twice before its first `stopped` line) were
+  ambiguous. Buffered settings lines and every guard/tool line now inherit both
+  fields from the instance context.
+- **Failed `writer` tool calls are logged.** A `release` rejected after another
+  session claimed the checkout at 2026-12-25T03:32:17Z left only the entry
+  `writer tool action=release` in the log. Failures now emit a `warn` line
+  `writer tool failed` with `sessionID`, `action`, and `error`.
+- **Path comparison follows the platform.** `isCanonicalLocation` folded
+  backslashes to slashes unconditionally, although a backslash is an ordinary
+  filename character on POSIX. Only Windows paths are folded now.
+- Validation: 161 tests on Node 24.23.0, typecheck clean; new guard tests cover
+  the observed merge-tree/rev-list/xargs commands and bypass rejections, manager
+  tests cover guard-total reconciliation, index tests cover version/setupId
+  stamping and writer-tool failure logging, and the adapter test covers
+  platform separator handling.
+
 ## 0.2.8 - 2026-12-23
 
 - **Safe `$(...)` command substitution inside read-only shell calls.** The

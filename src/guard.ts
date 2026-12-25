@@ -101,6 +101,7 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "git check-ignore",
   "git check-attr",
   "git merge-base",
+  "git merge-tree",
   "git shortlog",
   "git show-ref",
   "git for-each-ref",
@@ -145,6 +146,7 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "npm -v",
   "npm --version",
   "curl",
+  "xargs grep",
 ])
 
 /** Version-only commands that must not take any extra arguments. */
@@ -211,10 +213,14 @@ function shellCommand(input: unknown): string | undefined {
   return typeof command === "string" ? command : undefined
 }
 
+type ShellOperator = "pipe" | "and" | "or" | "list"
+
 interface ShellScan {
   readonly segments: readonly string[]
   /** Same length per segment, with quoted/escaped content replaced by `_`. */
   readonly structural: readonly string[]
+  /** Top-level operators between consecutive segments, aligned to segments[1..]. */
+  readonly operators: readonly ShellOperator[]
   readonly unterminated: boolean
 }
 
@@ -226,6 +232,8 @@ interface ShellScan {
 function scanShell(command: string): ShellScan {
   const segments: string[] = []
   const structural: string[] = []
+  const operators: ShellOperator[] = []
+  let pendingOperator: ShellOperator | undefined
   let raw = ""
   let flat = ""
   let quote: "'" | '"' | null = null
@@ -234,11 +242,17 @@ function scanShell(command: string): ShellScan {
   const flush = (): void => {
     const trimmedRaw = raw.trim()
     if (trimmedRaw) {
+      if (segments.length > 0 && pendingOperator) operators.push(pendingOperator)
+      pendingOperator = undefined
       segments.push(trimmedRaw)
       structural.push(flat.trim())
     }
     raw = ""
     flat = ""
+  }
+  const separator = (operator: ShellOperator): void => {
+    flush()
+    pendingOperator = operator
   }
 
   for (let index = 0; index < command.length; index += 1) {
@@ -297,18 +311,18 @@ function scanShell(command: string): ShellScan {
       continue
     }
     if (char === "\n" || char === ";") {
-      flush()
+      separator("list")
       continue
     }
     if (char === "&" || char === "|") {
       const next = command[index + 1]
       if (next === char) {
-        flush()
+        separator(char === "&" ? "and" : "or")
         index += 1
         continue
       }
       if (char === "|") {
-        flush()
+        separator("pipe")
         continue
       }
       raw += char
@@ -320,7 +334,7 @@ function scanShell(command: string): ShellScan {
   }
 
   flush()
-  return { segments, structural, unterminated: quote !== null || escaped }
+  return { segments, structural, operators, unterminated: quote !== null || escaped }
 }
 
 /** Split a command into independently checked pipeline/list segments. */
@@ -336,9 +350,92 @@ export function splitShellSegments(command: string): string[] {
 const SAFE_SUBSTITUTION_PREFIXES: readonly string[] = [
   "git merge-base",
   "git rev-parse",
+  "git rev-list",
   "git branch --show-current",
   "pwd",
 ]
+
+/** `git rev-list` flags that only filter commits and never emit arbitrary text. */
+const SAFE_REV_LIST_FLAGS = new Set([
+  "--merges",
+  "--no-merges",
+  "--first-parent",
+  "--reverse",
+  "--all",
+  "--branches",
+  "--tags",
+  "--remotes",
+  "--count",
+  "--topo-order",
+  "--date-order",
+  "--ancestry-path",
+  "--simplify-merges",
+])
+
+/** `git rev-list` flags that consume the next token as a value. */
+const REV_LIST_VALUE_FLAGS = new Set(["--max-count", "-n", "--skip"])
+
+/** `git rev-list` flags whose output cannot be arbitrary text. */
+function isSafeRevListArgs(compact: string): boolean {
+  const prefix = "git rev-list"
+  if (compact === prefix || /['"]/.test(compact)) return false
+  const args = compact.slice(prefix.length + 1).split(" ")
+  if (args.length === 0) return false
+  let expectValue = false
+  let pathsOnly = false
+  for (const arg of args) {
+    if (!arg) return false
+    if (expectValue) {
+      if (!/^\d+$/.test(arg)) return false
+      expectValue = false
+      continue
+    }
+    if (pathsOnly) {
+      if (!/^[A-Za-z0-9._/@{}~^:+,-]+$/.test(arg)) return false
+      continue
+    }
+    if (arg === "--") {
+      pathsOnly = true
+      continue
+    }
+    if (!arg.startsWith("-")) {
+      if (!/^[A-Za-z0-9._/@{}~^:+,-]+$/.test(arg)) return false
+      continue
+    }
+    if (/^-\d+$/.test(arg) || /^-n\d+$/.test(arg)) continue
+    if (SAFE_REV_LIST_FLAGS.has(arg)) continue
+    if (REV_LIST_VALUE_FLAGS.has(arg)) {
+      expectValue = true
+      continue
+    }
+    if (/^--(max-count|skip|since|until|author|grep)=.+$/.test(arg)) continue
+    return false
+  }
+  return !expectValue
+}
+
+/** Only line-limiting filters may follow a safe producer inside `$(...)`. */
+function isSafeSubstitutionLimiter(raw: string): boolean {
+  if (/['"`$;&|<>]/.test(raw)) return false
+  const tokens = raw.trim().split(/\s+/)
+  const command = tokens[0]
+  if (command !== "head" && command !== "tail") return false
+  let expectValue = false
+  for (const token of tokens.slice(1)) {
+    if (expectValue) {
+      if (!/^\d+$/.test(token)) return false
+      expectValue = false
+      continue
+    }
+    if (token === "-n" || token === "--lines") {
+      expectValue = true
+      continue
+    }
+    if (/^-\d+$/.test(token) || /^-n\d+$/.test(token) || /^--lines=\d+$/.test(token)) continue
+    return false
+  }
+  return !expectValue
+}
 
 /** `git rev-parse` flags whose output cannot be an arbitrary string. */
 const SAFE_REV_PARSE_FLAGS = new Set([
@@ -463,7 +560,7 @@ function extractCommandSubstitutions(command: string): SubstitutionScan {
   return { command: text, substitutions, unsafe: quote !== null || escaped }
 }
 
-/** Only a single read-only value-producing command may run in `$(...)`. */
+/** A safe value producer, optionally followed by line-limiting filters, may run in `$(...)`. */
 function isSafeCommandSubstitution(command: string): boolean {
   const trimmed = command.trim()
   if (!trimmed) return false
@@ -471,41 +568,51 @@ function isSafeCommandSubstitution(command: string): boolean {
     trimmed.includes("`") ||
     trimmed.includes("$(") ||
     trimmed.includes("<(") ||
-    trimmed.includes(">(")
+    trimmed.includes(">(") ||
+    /[|&]\s*$/.test(trimmed)
   ) {
     return false
   }
   const scan = scanShell(trimmed)
-  if (scan.unterminated || scan.segments.length !== 1) return false
-  const raw = scan.segments[0]!
-  const masked = scan.structural[0]!
-  const withoutFdDup = masked.replace(/\d*>&\d+(?![A-Za-z0-9_])/g, "")
-  if (withoutFdDup.includes("&")) return false
-  if (hasUnsafeRedirection(withoutFdDup)) return false
-  const segment = stripEnvAssignments(raw)
-  if (!segment) return false
-  const normalized = normalizeGitInvocation(segment)
-  const compact = normalized.replace(/\s+/g, " ").trim()
-  const prefix = SAFE_SUBSTITUTION_PREFIXES.find(
-    (candidate) => compact === candidate || compact.startsWith(`${candidate} `),
-  )
-  if (!prefix) return false
-  if (prefix === "git branch --show-current" && compact !== prefix) return false
-  if (prefix === "pwd" && compact !== "pwd" && compact !== "pwd -P" && compact !== "pwd -L") {
-    return false
-  }
-  if (prefix === "git rev-parse") {
-    if (compact === prefix || /['"]/.test(compact)) return false
-    const args = compact.slice(prefix.length + 1).split(" ")
-    if (args.length === 0) return false
-    for (const arg of args) {
-      if (!arg) return false
-      if (!arg.startsWith("-")) continue
-      if (/^--short=\d+$/.test(arg)) continue
-      if (!SAFE_REV_PARSE_FLAGS.has(arg)) return false
+  if (scan.unterminated || scan.segments.length === 0) return false
+  if (scan.operators.some((operator) => operator !== "pipe")) return false
+  for (let index = 0; index < scan.segments.length; index += 1) {
+    const raw = scan.segments[index]!
+    const masked = scan.structural[index]!
+    const withoutFdDup = masked.replace(/\d*>&\d+(?![A-Za-z0-9_])/g, "")
+    if (withoutFdDup.includes("&")) return false
+    if (hasUnsafeRedirection(withoutFdDup)) return false
+    if (index > 0) {
+      if (!isSafeSubstitutionLimiter(raw)) return false
+      continue
     }
+    const segment = stripEnvAssignments(raw)
+    if (!segment) return false
+    const normalized = normalizeGitInvocation(segment)
+    const compact = normalized.replace(/\s+/g, " ").trim()
+    const prefix = SAFE_SUBSTITUTION_PREFIXES.find(
+      (candidate) => compact === candidate || compact.startsWith(`${candidate} `),
+    )
+    if (!prefix) return false
+    if (prefix === "git branch --show-current" && compact !== prefix) return false
+    if (prefix === "pwd" && compact !== "pwd" && compact !== "pwd -P" && compact !== "pwd -L") {
+      return false
+    }
+    if (prefix === "git rev-parse") {
+      if (compact === prefix || /['"]/.test(compact)) return false
+      const args = compact.slice(prefix.length + 1).split(" ")
+      if (args.length === 0) return false
+      for (const arg of args) {
+        if (!arg) return false
+        if (!arg.startsWith("-")) continue
+        if (/^--short=\d+$/.test(arg)) continue
+        if (!SAFE_REV_PARSE_FLAGS.has(arg)) return false
+      }
+    }
+    if (prefix === "git rev-list" && !isSafeRevListArgs(compact)) return false
+    if (!segmentIsSafe(normalized, prefix, maskQuoted(normalized))) return false
   }
-  return segmentIsSafe(normalized, prefix, maskQuoted(normalized))
+  return true
 }
 
 /** Whether every segment of `command` is an allowed read-only command. */
@@ -611,6 +718,37 @@ function hasUnsafeRedirection(segment: string): boolean {
   return /(?:\d?>>?|&>)/.test(withoutDevNull)
 }
 
+/** `git merge-tree` is read-only only in trivial-merge mode: reject write-tree and friends. */
+const MERGE_TREE_FLAGS = new Set([
+  "--trivial-merge",
+  "--messages",
+  "--no-messages",
+  "-z",
+  "--name-only",
+  "--allow-unrelated-histories",
+  "--no-merge-base",
+  "--quiet",
+])
+
+function isReadOnlyMergeTree(structural: string): boolean {
+  const tokens = structural.trim().split(/\s+/)
+  let expectValue = false
+  for (const token of tokens.slice(2)) {
+    if (expectValue) {
+      if (token.startsWith("-")) return false
+      expectValue = false
+      continue
+    }
+    if (!token.startsWith("-")) continue
+    if (token === "--merge-base") {
+      expectValue = true
+      continue
+    }
+    if (!MERGE_TREE_FLAGS.has(token)) return false
+  }
+  return !expectValue
+}
+
 /** Per-command flags that would turn a nominally read-only command into a writer. */
 function segmentIsSafe(segment: string, prefix: string, structural: string): boolean {
   const lower = structural.toLowerCase()
@@ -641,6 +779,9 @@ function segmentIsSafe(segment: string, prefix: string, structural: string): boo
     if (/(^|\s)--output(=|\s|$)/.test(structural)) return false
     if (/(^|\s)--ext-diff(\s|$)/.test(structural)) return false
     if (/\bgit\s+ls-remote\b/.test(lower) && /(^|\s)--upload-pack(=|\s|$)/.test(structural)) {
+      return false
+    }
+    if (/\bgit\s+merge-tree\b/.test(lower) && !isReadOnlyMergeTree(structural)) {
       return false
     }
     if (/\bgit\s+fsck\b/.test(lower) && /(^|\s)--lost-found(\s|$)/.test(structural)) return false

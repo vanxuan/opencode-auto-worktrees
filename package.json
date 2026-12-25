@@ -1,6 +1,6 @@
 {
   "name": "opencode-auto-worktrees",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "OpenCode 2 plugin that coordinates one writer per shared checkout and isolates top-level sessions in per-session Git worktrees.",
   "type": "module",
   "license": "MIT",
@@ -49,4 +49,3 @@
     "typescript": "^5.7.0"
   }
 }
-
