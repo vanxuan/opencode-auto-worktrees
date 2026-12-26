@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.10 - 2026-12-26
+
+- **Read-only allowlist coverage from the 2026-12-25 Magento window.** The
+  0.2.9 window (2,662 records, zero warnings/errors; 2,467 guard decisions and
+  24 blocked calls: 16 shell, 5 write, 3 execute) had two read-only inspection
+  patterns denied:
+  - `sed -E` (and other non-in-place `sed` forms) for env/redaction pipelines.
+    Plain `sed` is now allowlisted while the in-place guard covers combined
+    and suffixed flags (`-i`, `-i.bak`, `-ni`, `-Ei`, `--in-place=.bak`).
+  - `curl -s -o /dev/null -w ...` HTTP status probes (one denied command had
+    three URL checks). `curl` now accepts header mode (`-I`/`--head`) or a
+    body discarded to `/dev/null` via `-o /dev/null` / `--output=/dev/null`
+    (including `--output=/dev/null`), while still rejecting any other output
+    file, `-O`/`--remote-name`, request bodies, method overrides, config, and
+    trace flags.
+- The remaining 22 blocked calls stay blocked by policy: shell `for` loops,
+  `mysql -e` reads and updates, `curl -o /tmp/...` payment callback probes,
+  `node script > file`, heredoc `cat >`, the `write` tool before a writer
+  claim, and Code Mode `execute` (including read-only tool calls). All 24
+  blocked 0.2.9 commands were replayed against the updated guard: the two
+  read-only inspection commands pass and the other 22 remain rejected.
+- Validation: 161 tests pass on Node 24.23.0, typecheck clean; new guard tests
+  cover the observed `sed -E` redaction and `/dev/null` status probes plus
+  rejection of in-place variants and output/body/method bypasses.
+
 ## 0.2.9 - 2026-12-25
 
 - **Read-only allowlist coverage from the 2026-12-23..25 Magento window.**

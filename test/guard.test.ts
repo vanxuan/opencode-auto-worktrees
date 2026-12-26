@@ -82,6 +82,15 @@ test("isReadOnlyShellCommand accepts common inspection commands", () => {
     "git show --stat --oneline $(git rev-list --merges origin/production..HEAD | head -2) | head -40",
     "git diff $(git rev-list --max-count=2 HEAD | tail -n 1) -- src/a.ts",
     "find /var/www/html/magento -name '*.php' | xargs grep -l \"PrismRealStock\\|SelectCart\" 2>/dev/null | head -20",
+    // 2026-12-25 Magento reader: redaction pipe with sed -E and HTTP status
+    // probes that discard the body to /dev/null.
+    "sed -E 's/(PASSWORD|SECRET|TOKEN|KEY)=.*/\\1=***REDACTED***/' file",
+    "sed 's/a/b/' file",
+    "sed -nE '1,20p' src/index.ts",
+    "curl -s -o /dev/null -w \"web:%{http_code}\\n\" http://swavi.localhost/ --max-time 10",
+    "curl -sS --output /dev/null -w '%{http_code}' https://example.com/health",
+    "curl -s --output=/dev/null https://example.com/health",
+    "curl -s -o /dev/null -I https://example.com/",
   ]
 
   for (const command of allowed) {
@@ -110,6 +119,10 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "find . -exec rm {} ;",
     "rg --pre ./run foo",
     "sed -i 's/a/b/' file",
+    "sed -i.bak 's/a/b/' file",
+    "sed -Ei 's/a/b/' file",
+    "sed -ni 's/a/b/p' file",
+    "sed --in-place=.bak 's/a/b/' file",
     "sort -o out file",
     "diff --output=out a b",
     "tree -o out",
@@ -176,11 +189,16 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "ls; rm -rf /",
     // Malformed shell: a lone `&` inside quotes is allowed, a real one is not.
     "ls && & sleep 1",
-    // curl is only read-only in header mode and never with output/body flags.
+    // curl is read-only only in header mode or with the body discarded to /dev/null.
     "curl -sS -o /tmp/home.json https://example.com/",
     "curl -sS https://example.com/",
     "curl -sS -X POST https://example.com/",
     "curl -sS -d a=b https://example.com/",
+    "curl -s -o /dev/null -X POST https://example.com/",
+    "curl -s -o /dev/null -d a=b https://example.com/",
+    "curl -s -o /dev/null -o /tmp/home.json https://example.com/",
+    "curl -s --output /dev/null --data x https://example.com/",
+    "curl -s -o /dev/null -O https://example.com/",
     "curl -sS -I -o /tmp/headers https://example.com/",
     "curl -sS -I --output /tmp/headers https://example.com/",
     "curl -sS -I -K config https://example.com/",

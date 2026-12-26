@@ -86,6 +86,7 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "sha1sum",
   "sha256sum",
   "cksum",
+  "sed",
   "sed -n",
   "sed --quiet",
   "git status",
@@ -767,7 +768,9 @@ function segmentIsSafe(segment: string, prefix: string, structural: string): boo
     return false
   }
   if (prefix === "rg" && /(^|\s)--pre(=|\s|$)/.test(structural)) return false
-  if (prefix.startsWith("sed") && /(^|\s)(-i|--in-place)(=|\s|$)/.test(structural)) return false
+  if (prefix.startsWith("sed") && /(^|\s)(-[A-Za-z]*i|--in-place(?:=|\s|$))/.test(structural)) {
+    return false
+  }
   if (prefix === "sort" && /(^|\s)(-o|--output)(=|\s|$)/.test(structural)) return false
   if (prefix === "diff" && /(^|\s)--output(=|\s|$)/.test(structural)) return false
   if (prefix === "tree" && /(^|\s)-o(\s|$)/.test(structural)) return false
@@ -819,9 +822,8 @@ function segmentIsSafe(segment: string, prefix: string, structural: string): boo
   return true
 }
 
-const CURL_FORBIDDEN_SHORT = new Set(["o", "O", "T", "d", "F", "K", "c", "D", "X"])
+const CURL_FORBIDDEN_SHORT = new Set(["O", "T", "d", "F", "K", "c", "D", "X"])
 const CURL_FORBIDDEN_LONG = new Set([
-  "output",
   "output-dir",
   "remote-name",
   "remote-name-all",
@@ -849,30 +851,51 @@ const CURL_FORBIDDEN_LONG = new Set([
 ])
 
 /**
- * Only header-only (`-I`/`--head`) curl calls are read-only: no output files,
- * request bodies, method overrides, config files, or trace files. A curl
- * without `-I` has no safe read-only form here and fails closed.
+ * Read-only curl forms are header mode (`-I`/`--head`) and status checks that
+ * discard the response body to `/dev/null` (`-o /dev/null` or
+ * `--output=/dev/null`, typically with `-w`). Any output file, request body,
+ * method override, config file, or trace file is rejected. Output file paths
+ * other than `/dev/null` are never accepted.
  */
 function isReadOnlyCurl(structural: string): boolean {
   const tokens = structural.trim().split(/\s+/).slice(1)
   let head = false
-  for (const token of tokens) {
+  let discardBody = false
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!
     if (token === "--head") {
       head = true
       continue
     }
     if (token.startsWith("--")) {
-      if (CURL_FORBIDDEN_LONG.has(token.slice(2).split("=")[0]!)) return false
+      const equals = token.indexOf("=")
+      const name = equals === -1 ? token.slice(2) : token.slice(2, equals)
+      if (name === "output") {
+        const value = equals === -1 ? tokens[++index] : token.slice(equals + 1)
+        if (value !== "/dev/null") return false
+        discardBody = true
+        continue
+      }
+      if (CURL_FORBIDDEN_LONG.has(name)) return false
       continue
     }
     if (token.startsWith("-") && token.length > 1) {
-      if (token.startsWith("--")) return false
-      for (let index = 1; index < token.length; index += 1) {
-        const flag = token[index]!
+      for (let pos = 1; pos < token.length; pos += 1) {
+        const flag = token[pos]!
+        if (flag === "I") {
+          head = true
+          continue
+        }
+        if (flag === "o") {
+          let value = token.slice(pos + 1)
+          if (!value) value = tokens[++index] ?? ""
+          if (value !== "/dev/null") return false
+          discardBody = true
+          break
+        }
         if (CURL_FORBIDDEN_SHORT.has(flag)) return false
-        if (flag === "I") head = true
       }
     }
   }
-  return head
+  return head || discardBody
 }
