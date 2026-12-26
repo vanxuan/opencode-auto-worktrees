@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.11 - 2026-12-26
+
+- **Startup adoption uses platform path matching.** The 0.2.10 host window
+  logged `worktree reconciliation complete` with `discovered: 12` and
+  `records: 11`: the host inventory returned forward-slash `C:/...` rows while
+  stored record/session directories used native `C:\...`, so strict `===` and
+  `Set.has` checks misclassified the canonical checkout and already-known
+  worktrees. `adopt()` now compares canonical, recorded, and session
+  directories with `samePath` (trailing separators, backslashes on Windows,
+  and Windows case), so routine skips stay routine and adoption records the
+  right `active` vs `pending-move` state.
+- **Reconciliation says what it skipped.** The startup `worktree reconciliation
+  complete` line now includes `skipped` counts by reason (for example
+  `{ "canonical": 1, "known": 11 }`), so `discovered` exceeding `records` is
+  explainable from the summary without per-entry debug noise.
+- Validation: 163 tests passing on Windows (162 + one Windows-only path test;
+  that test skips on POSIX), typecheck clean.
+
 ## 0.2.10 - 2026-12-26
 
 - **Read-only allowlist coverage from the 2026-12-25 Magento window.** The

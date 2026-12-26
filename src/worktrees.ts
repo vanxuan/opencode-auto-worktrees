@@ -486,7 +486,7 @@ export function createWorktreeManager(
       return { adopted: 0, skipped: {} }
     }
 
-    const known = new Set([...records.values()].map((record) => record.directory))
+    const known = [...records.values()].map((record) => record.directory)
     const skipped: Record<string, number> = {}
     const skip = (reason: string): void => {
       skipped[reason] = (skipped[reason] ?? 0) + 1
@@ -494,11 +494,11 @@ export function createWorktreeManager(
     let adopted = 0
 
     for (const entry of discovered) {
-      if (entry.directory === host.directory) {
+      if (samePath(entry.directory, host.directory)) {
         skip("canonical")
         continue
       }
-      if (known.has(entry.directory)) {
+      if (known.some((directory) => samePath(directory, entry.directory))) {
         skip("known")
         continue
       }
@@ -547,16 +547,14 @@ export function createWorktreeManager(
         skip("archived-session")
         continue
       }
-      if (
-        session.directory !== entry.directory &&
-        session.directory &&
-        session.directory !== host.directory
-      ) {
+      const sessionAtEntry = Boolean(session.directory && samePath(session.directory, entry.directory))
+      const sessionAtCanonical = Boolean(session.directory && samePath(session.directory, host.directory))
+      if (session.directory && !sessionAtEntry && !sessionAtCanonical) {
         skip("session-elsewhere")
         continue
       }
 
-      const state = session.directory === entry.directory ? "active" : "pending-move"
+      const state = sessionAtEntry ? "active" : "pending-move"
       records.set(sessionID, {
         sessionID,
         projectID: host.projectID,
@@ -1018,6 +1016,7 @@ export function createWorktreeManager(
       ...summary,
       discovered: discovered.length,
       adopted: adoption.adopted,
+      skipped: adoption.skipped,
       durationMs: Date.now() - startedAt,
     })
 

@@ -665,7 +665,87 @@ test("startup debug logging summarizes adoption decisions", async () => {
     dropped: 0,
     discovered: 2,
     adopted: 1,
+    skipped: { "prefix-mismatch": 1 },
   })
+})
+
+test("startup adoption treats equivalent canonical and recorded paths as routine skips", async () => {
+  const f = makeHost({
+    sessions: [session("ses_1", { directory: "/worktrees/session-ses_1" })],
+    worktreeState: {
+      directory: "/project",
+      projectID: "proj_1",
+      records: [
+        {
+          sessionID: "ses_1",
+          projectID: "proj_1",
+          directory: "/worktrees/session-ses_1",
+          createdAt: 1,
+          updatedAt: 2,
+          state: "active",
+        },
+      ],
+    },
+    paths: ["/worktrees/session-ses_1"],
+    worktrees: [
+      { directory: "/project/", strategy: "git" },
+      { directory: "/worktrees/session-ses_1/", strategy: "git" },
+    ],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.start()
+  manager.stop()
+
+  const complete = entries.find((entry) => entry.message === "worktree reconciliation complete")
+  const { durationMs, ...details } = complete?.details ?? {}
+  assert.equal(typeof durationMs, "number")
+  assert.equal(details.discovered, 2)
+  assert.equal(details.adopted, 0)
+  assert.deepEqual(details.skipped, { canonical: 1, known: 1 })
+})
+
+test("startup adoption matches forward-slash inventory with backslash records on Windows", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows path semantics")
+    return
+  }
+  const f = makeHost({
+    directory: "C:\\project",
+    sessions: [session("ses_1", { directory: "C:\\worktrees\\session-ses_1" })],
+    worktreeState: {
+      directory: "C:\\project",
+      projectID: "proj_1",
+      records: [
+        {
+          sessionID: "ses_1",
+          projectID: "proj_1",
+          directory: "C:\\worktrees\\session-ses_1",
+          createdAt: 1,
+          updatedAt: 2,
+          state: "active",
+        },
+      ],
+    },
+    paths: ["C:/worktrees/session-ses_1", "C:\\worktrees\\session-ses_1"],
+    worktrees: [
+      { directory: "C:/project/", strategy: "git" },
+      { directory: "C:/worktrees/session-ses_1", strategy: "git" },
+    ],
+  })
+  const { logger, entries } = memoryLogger()
+  const manager = createWorktreeManager(f.host, logger)
+
+  await manager.start()
+  manager.stop()
+
+  const complete = entries.find((entry) => entry.message === "worktree reconciliation complete")
+  const { durationMs, ...details } = complete?.details ?? {}
+  assert.equal(typeof durationMs, "number")
+  assert.equal(details.discovered, 2)
+  assert.equal(details.adopted, 0)
+  assert.deepEqual(details.skipped, { canonical: 1, known: 1 })
 })
 
 test("startup logs one summary and no per-record already-active lines", async () => {
@@ -722,6 +802,7 @@ test("startup logs one summary and no per-record already-active lines", async ()
     dropped: 0,
     discovered: 0,
     adopted: 0,
+    skipped: {},
   })
   // The old boot block is gone; the summary carries its counts.
   for (const removed of ["worktree support", "worktree state loaded", "worktree inventory", "worktree adoption"]) {
