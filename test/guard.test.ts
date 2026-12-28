@@ -69,6 +69,10 @@ test("isReadOnlyShellCommand accepts common inspection commands", () => {
     "which npx node npm playwright 2>&1 | head -10; echo \"===\"; node -v; npm -v 2>&1 | tail -2",
     "node --version",
     "npm --version",
+    // 2026-12-28 Magento reader: process listing and npx version probe.
+    "ps -ef | grep -E 'next|go run|https-proxy' | grep -v grep | head -20",
+    "npx --version",
+    "npx -v",
     // 2026-12-23 Magento reader: merge-base substitution inside git diff.
     "git diff $(git merge-base HEAD MERGE_HEAD) HEAD -- app/code/Acfc/Foo.php",
     "git diff $(git merge-base HEAD MERGE_HEAD) MERGE_HEAD -- app/code/Acfc/Foo.php",
@@ -140,6 +144,10 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "node --version --experimental",
     "npm -v install",
     "npm --version --global",
+    "npx -v install",
+    "npx --version --yes",
+    "npx create-app",
+    "git fetch origin production",
     // Substitutions only allow a single safe value-producing read command.
     "diff <(ls) <(ls)",
     "echo $(git status)",

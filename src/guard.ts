@@ -50,6 +50,7 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "tree",
   "which",
   "type",
+  "ps",
   "printenv",
   "env",
   "echo",
@@ -146,6 +147,8 @@ export const DEFAULT_READ_ONLY_COMMANDS: readonly string[] = Object.freeze([
   "node --version",
   "npm -v",
   "npm --version",
+  "npx -v",
+  "npx --version",
   "curl",
   "xargs grep",
 ])
@@ -156,6 +159,8 @@ const EXACT_READ_ONLY_COMMANDS = new Set([
   "node --version",
   "npm -v",
   "npm --version",
+  "npx -v",
+  "npx --version",
 ])
 
 export interface ToolDecision {

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.12 - 2026-12-28
+
+- **Read-only allowlist coverage from the 2026-12-28 Magento window.** Of nine
+  blocked mutations, six were Code Mode `execute` calls and three were shell
+  commands; two shell commands were read-only inspection denied only by the
+  allowlist: `ps -ef | grep ...` for process checks and `npx --version` next to
+  `node -v`/`npm --version`. `ps` is now a read-only base command and
+  `npx -v`/`npx --version` are exact-only version checks (extra arguments stay
+  blocked). The remaining shell denial was `git fetch origin production`, which
+  stays rejected because it mutates local refs; Code Mode `execute` stays
+  blocked because it can reach writer tools or fetch.
+- Validation: 163 tests passing, typecheck clean.
+
 ## 0.2.11 - 2026-12-26
 
 - **Startup adoption uses platform path matching.** The 0.2.10 host window
