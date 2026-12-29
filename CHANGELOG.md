@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.13 - 2026-12-29
+
+- **Read-only curl GET/HEAD requests.** The 2026-12-29 Magento window (0.4.3
+  context-clues, 729 requests, zero errors) showed one remaining read-only shell
+  denial in the current auto-worktrees version: a reader session ran
+  `curl -sS -i -H 'Accept: application/json' .../api/magento/auth/csrf` and was
+  blocked because curl previously required header mode or a body discarded to
+  `/dev/null`. Plain GET/HEAD curl with output to stdout or a pipe, including
+  `-i` and custom `-H` headers, is now allowed; output files other than
+  `/dev/null`, request bodies/uploads, method overrides, config/trace flags,
+  cookie jars, dump headers, and FTP quote commands stay rejected. The other
+  current-version blocked calls stay blocked by policy: `mysql` queries, curl
+  `-D/-c` file writes, `git fetch`, and Code Mode `execute`.
+- Validation: tests below cover the observed Magento command plus GET/HEAD
+  stdout variants and reject upload/body/method/output/cookie/header/quote
+  bypasses; typecheck clean.
+
 ## 0.2.12 - 2026-12-28
 
 - **Read-only allowlist coverage from the 2026-12-28 Magento window.** Of nine

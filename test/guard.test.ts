@@ -95,6 +95,11 @@ test("isReadOnlyShellCommand accepts common inspection commands", () => {
     "curl -sS --output /dev/null -w '%{http_code}' https://example.com/health",
     "curl -s --output=/dev/null https://example.com/health",
     "curl -s -o /dev/null -I https://example.com/",
+    // 2026-12-29 Magento reader: read-only API probes with headers and stdout body.
+    "curl -sS -i -H 'Accept: application/json' https://swa-dryrun.acfc.com.vn/api/magento/auth/csrf",
+    "curl -sS https://example.com/",
+    "curl -sS -H 'Authorization: Bearer token' https://example.com/api | jq .",
+    "curl --head --max-time 10 https://example.com/",
   ]
 
   for (const command of allowed) {
@@ -197,9 +202,8 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "ls; rm -rf /",
     // Malformed shell: a lone `&` inside quotes is allowed, a real one is not.
     "ls && & sleep 1",
-    // curl is read-only only in header mode or with the body discarded to /dev/null.
+    // curl is read-only only when it cannot write files, upload bodies, or override the method.
     "curl -sS -o /tmp/home.json https://example.com/",
-    "curl -sS https://example.com/",
     "curl -sS -X POST https://example.com/",
     "curl -sS -d a=b https://example.com/",
     "curl -s -o /dev/null -X POST https://example.com/",
@@ -210,6 +214,12 @@ test("isReadOnlyShellCommand rejects mutating commands and bypasses", () => {
     "curl -sS -I -o /tmp/headers https://example.com/",
     "curl -sS -I --output /tmp/headers https://example.com/",
     "curl -sS -I -K config https://example.com/",
+    "curl -sS -F file=@a.txt https://example.com/upload",
+    "curl -sS -T a.txt https://example.com/upload",
+    "curl -sS --json '{\"a\":1}' https://example.com/",
+    "curl -sS --cookie-jar /tmp/cookies https://example.com/",
+    "curl -sS --dump-header /tmp/headers https://example.com/",
+    "curl -sS -Q 'DELE file' ftp://example.com/",
     "env rm -rf /",
     "env FOO=bar rm -rf /",
     "mysql -e 'DELETE FROM sales_order' 2>/dev/null",

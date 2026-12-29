@@ -827,7 +827,7 @@ function segmentIsSafe(segment: string, prefix: string, structural: string): boo
   return true
 }
 
-const CURL_FORBIDDEN_SHORT = new Set(["O", "T", "d", "F", "K", "c", "D", "X"])
+const CURL_FORBIDDEN_SHORT = new Set(["O", "T", "d", "F", "K", "c", "D", "X", "Q"])
 const CURL_FORBIDDEN_LONG = new Set([
   "output-dir",
   "remote-name",
@@ -844,6 +844,7 @@ const CURL_FORBIDDEN_LONG = new Set([
   "cookie-jar",
   "dump-header",
   "request",
+  "quote",
   "json",
   "next",
   "libcurl",
@@ -856,51 +857,43 @@ const CURL_FORBIDDEN_LONG = new Set([
 ])
 
 /**
- * Read-only curl forms are header mode (`-I`/`--head`) and status checks that
- * discard the response body to `/dev/null` (`-o /dev/null` or
- * `--output=/dev/null`, typically with `-w`). Any output file, request body,
- * method override, config file, or trace file is rejected. Output file paths
- * other than `/dev/null` are never accepted.
+ * Read-only curl forms are plain GET/HEAD requests whose response goes to
+ * stdout/pipes, including header mode (`-I`/`--head`), status probes that
+ * discard the body to `/dev/null` (`-o /dev/null` / `--output=/dev/null`), and
+ * custom request headers (`-H`). Any output file other than `/dev/null`,
+ * request body, method override, upload, config file, or trace file is
+ * rejected; the agent's `-i`/`-H` API reads from the 2026-12-29 Magento reader
+ * window no longer need a writer session.
  */
 function isReadOnlyCurl(structural: string): boolean {
   const tokens = structural.trim().split(/\s+/).slice(1)
-  let head = false
-  let discardBody = false
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!
-    if (token === "--head") {
-      head = true
-      continue
-    }
     if (token.startsWith("--")) {
       const equals = token.indexOf("=")
       const name = equals === -1 ? token.slice(2) : token.slice(2, equals)
       if (name === "output") {
         const value = equals === -1 ? tokens[++index] : token.slice(equals + 1)
         if (value !== "/dev/null") return false
-        discardBody = true
         continue
       }
+      if (name === "head") continue
       if (CURL_FORBIDDEN_LONG.has(name)) return false
       continue
     }
     if (token.startsWith("-") && token.length > 1) {
       for (let pos = 1; pos < token.length; pos += 1) {
         const flag = token[pos]!
-        if (flag === "I") {
-          head = true
-          continue
-        }
+        if (flag === "I") continue
         if (flag === "o") {
           let value = token.slice(pos + 1)
           if (!value) value = tokens[++index] ?? ""
           if (value !== "/dev/null") return false
-          discardBody = true
           break
         }
         if (CURL_FORBIDDEN_SHORT.has(flag)) return false
       }
     }
   }
-  return head || discardBody
+  return true
 }
